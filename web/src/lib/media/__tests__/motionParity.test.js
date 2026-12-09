@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { detectMotionPhoto, splitMotionPhoto } from '../motionPhoto.js'
 
 const require = createRequire(import.meta.url)
-const server = require('../../../../../../server/utils/motionPhoto.js')
+const server = require('../../../../../server/utils/motionPhoto.js')
 const clip = Buffer.from('000000186674797069736f6d0000000069736f6d6d703432', 'hex')
 function jpeg(xmp = '') {
   const payload = Buffer.from(`http://ns.adobe.com/xap/1.0/\0${xmp}`, 'latin1')
