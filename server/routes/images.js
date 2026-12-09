@@ -2,7 +2,44 @@ const { Router } = require('express');
 const axios = require('axios');
 const alist = require('../utils/alist');
 
-async function getDirectUrl(db, CONFIG, key) {
+const VARIANTS = ['thumb', 'archive', 'live'];
+const warnedSchema = new Set();
+
+function isMissingSchema(err) {
+    return err.code === 'ER_NO_SUCH_TABLE' || err.code === 'ER_BAD_FIELD_ERROR';
+}
+
+function warnMissingSchema(feature) {
+    if (warnedSchema.has(feature)) return;
+    warnedSchema.add(feature);
+    console.warn(`[Images] ${feature} 尚未升级，使用兼容模式；请执行 migrate-compression.sql`);
+}
+
+function validateVariant(req, res) {
+    if (req.query.variant === undefined || VARIANTS.includes(req.query.variant)) return true;
+    res.status(400).json({ error: '不支持的图片变体，仅支持 thumb、archive、live' });
+    return false;
+}
+
+async function findVariant(db, key, variant) {
+    if (variant === undefined) return null;
+    try {
+        const [rows] = await db.query(
+            `SELECT v.upload_path, v.mime_type
+             FROM image_variants v
+             JOIN image_images i ON i.image_key = v.image_key
+             WHERE v.image_key = ? AND v.variant = ? AND i.status = 1 LIMIT 1`,
+            [key, variant]
+        );
+        return rows[0] || null;
+    } catch (err) {
+        if (!isMissingSchema(err)) throw err;
+        warnMissingSchema('image_variants');
+        return null;
+    }
+}
+
+async function getDirectUrl(db, CONFIG, key, remotePathOverride = null) {
     await db.query('UPDATE image_images SET last_accessed_at = NOW() WHERE image_key = ?', [key]);
 
     const [rows] = await db.query(
@@ -42,6 +79,8 @@ async function getDirectUrl(db, CONFIG, key) {
         remotePath = `${CONFIG.defaultAlist.mountPath}/${key}`;
     }
 
+    if (remotePathOverride) remotePath = remotePathOverride;
+
     let directUrl;
     if (token) {
         try {
@@ -64,13 +103,20 @@ function createImageRouter(db, CONFIG, authMiddleware) {
 
     router.get('/direct/:image_key', async (req, res) => {
         const key = req.params.image_key;
+        if (!validateVariant(req, res)) return;
 
         try {
-            const directUrl = await getDirectUrl(db, CONFIG, key);
+            const variant = await findVariant(db, key, req.query.variant);
+            if (req.query.variant && req.query.variant !== 'thumb' && !variant) {
+                return res.status(404).json({ error: '图片变体不存在' });
+            }
+            const directUrl = await getDirectUrl(db, CONFIG, key, variant?.upload_path);
             console.log('[direct] 获取到直链:', directUrl);
             res.json({ success: true, url: directUrl });
         } catch (err) {
             console.error('[direct] 获取直链失败:', err.message);
+            // A failed variant lookup must never turn into a display download.
+            if (req.query.variant) return res.status(500).json({ error: '获取图片变体直链失败' });
             const fallbackUrl = encodeURI(`${CONFIG.defaultAlist.url}/d${CONFIG.defaultAlist.mountPath}/${key}`);
             res.json({ success: false, url: fallbackUrl, error: err.message });
         }
@@ -78,9 +124,14 @@ function createImageRouter(db, CONFIG, authMiddleware) {
 
     router.get('/img/:image_key', async (req, res) => {
         const key = req.params.image_key;
+        if (!validateVariant(req, res)) return;
 
         try {
-            const directUrl = await getDirectUrl(db, CONFIG, key);
+            const variant = await findVariant(db, key, req.query.variant);
+            if (req.query.variant && req.query.variant !== 'thumb' && !variant) {
+                return res.status(404).json({ error: '图片变体不存在' });
+            }
+            const directUrl = await getDirectUrl(db, CONFIG, key, variant?.upload_path);
             console.log('[img] 获取到直链:', directUrl);
 
             const response = await axios.get(directUrl, {
@@ -88,7 +139,7 @@ function createImageRouter(db, CONFIG, authMiddleware) {
                 timeout: 15000,
             });
 
-            res.setHeader('Content-Type', response.headers['content-type'] || 'image/jpeg');
+            res.setHeader('Content-Type', variant?.mime_type || response.headers['content-type'] || 'image/jpeg');
             res.setHeader('Cache-Control', 'public, max-age=86400');
 
             response.data.pipe(res);
@@ -111,9 +162,10 @@ function createImageRouter(db, CONFIG, authMiddleware) {
                 : 'WHERE i.status = 1';
             const params = q ? [q, q, limit, offset] : [limit, offset];
 
-            const [rows] = await db.query(
+            const queryPage = withCompression => db.query(
                 `SELECT i.id, i.image_key, i.mount_key, i.upload_path, i.is_private, i.original_name, i.description, i.file_size, i.mime_type,
                         i.uploaded_at, i.last_accessed_at, u.username as uploader
+                        ${withCompression ? ', i.original_size, i.is_live, i.process_mode, i.width, i.height' : ''}
                  FROM image_images i
                  LEFT JOIN users u ON i.uploader_id = u.id
                  ${where}
@@ -122,12 +174,47 @@ function createImageRouter(db, CONFIG, authMiddleware) {
                 params
             );
 
+            let rows;
+            try {
+                [rows] = await queryPage(true);
+            } catch (err) {
+                if (!isMissingSchema(err)) throw err;
+                warnMissingSchema('image_images 压缩字段');
+                [rows] = await queryPage(false);
+            }
+
             const [[{ total }]] = await db.query(
                 `SELECT COUNT(*) as total FROM image_images i ${where}`,
                 q ? [q, q] : []
             );
 
-            res.json({ data: rows, total, page, limit, pages: Math.ceil(total / limit) });
+            const variantsByKey = new Map();
+            if (rows.length) {
+                try {
+                    const [variants] = await db.query(
+                        'SELECT image_key, variant FROM image_variants WHERE image_key IN (?)',
+                        [rows.map(row => row.image_key)]
+                    );
+                    for (const variant of variants) {
+                        if (!variantsByKey.has(variant.image_key)) variantsByKey.set(variant.image_key, new Set());
+                        variantsByKey.get(variant.image_key).add(variant.variant);
+                    }
+                } catch (err) {
+                    if (!isMissingSchema(err)) throw err;
+                    warnMissingSchema('image_variants');
+                }
+            }
+
+            const data = rows.map(row => ({
+                ...row,
+                variants: VARIANTS.filter(variant => variantsByKey.get(row.image_key)?.has(variant)),
+                is_live: Number(row.is_live) === 1 ? 1 : 0,
+                original_size: row.original_size ?? null,
+                process_mode: row.process_mode ?? null,
+                width: row.width ?? null,
+                height: row.height ?? null,
+            }));
+            res.json({ data, total, page, limit, pages: Math.ceil(total / limit) });
         } catch (err) {
             console.error(err);
             res.status(500).json({ error: '查询失败' });
@@ -173,13 +260,24 @@ function createImageRouter(db, CONFIG, authMiddleware) {
 
     router.get('/stats', authMiddleware, async (req, res) => {
         try {
-            const [[stats]] = await db.query(`
+            const queryStats = withOriginalSize => db.query(`
                 SELECT
                     COUNT(*) AS total_images,
                     SUM(file_size) AS total_size,
+                    ${withOriginalSize ? 'SUM(COALESCE(original_size, file_size)) AS total_original_size,' : ''}
                     SUM(CASE WHEN DATE(uploaded_at) = CURDATE() THEN 1 ELSE 0 END) AS today_uploads
                 FROM image_images WHERE status = 1
             `);
+
+            let stats;
+            try {
+                [[stats]] = await queryStats(true);
+            } catch (err) {
+                if (!isMissingSchema(err)) throw err;
+                warnMissingSchema('image_images.original_size');
+                [[stats]] = await queryStats(false);
+                stats.total_original_size = stats.total_size;
+            }
 
             const [[backupStats]] = await db.query(`
                 SELECT
