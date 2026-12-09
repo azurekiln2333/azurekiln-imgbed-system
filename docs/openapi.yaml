@@ -183,10 +183,17 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/InsufficientScope' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /images/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 图片记录数值 ID
+        schema: { type: integer, format: int64 }
     delete:
       tags: [Images]
       summary: 删除本人图片（软删除）
-      description: 此端点按 image_key 删除；旧版客户端也可使用 DELETE /images/{id}。
+      description: 按图片记录 ID 删除；非本人图片按不存在处理。
       security:
         - bearerAuth: [write]
       responses:
@@ -259,27 +266,6 @@ paths:
               schema: { $ref: '#/components/schemas/Stats' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/InsufficientScope' }
-  /images/{id}:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        description: 图片记录数值 ID
-        schema: { type: integer, format: int64 }
-    delete:
-      tags: [Images]
-      summary: 按记录 ID 删除本人图片（兼容端点）
-      security:
-        - bearerAuth: [write]
-      responses:
-        '200':
-          description: 删除成功
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/SuccessResponse' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/InsufficientScope' }
-        '404': { $ref: '#/components/responses/NotFound' }
   /direct/{image_key}:
     get:
       tags: [Public media]
@@ -426,7 +412,7 @@ components:
       required: [url, thumb, archive, live, markdown, html, bbcode]
       properties:
         url: { type: string, format: uri }
-        thumb: { type: [string, 'null'], format: uri }
+        thumb: { type: string, format: uri, description: 缩略图不存在时回退到展示图 }
         archive: { type: [string, 'null'], format: uri }
         live: { type: [string, 'null'], format: uri }
         markdown: { type: string }
