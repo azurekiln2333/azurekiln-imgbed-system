@@ -1,8 +1,8 @@
 # mc-serve implementation report
 
-Task: `.trellis/tasks/12-09-mc-settings-serving`  
-Branch: `feat/media-compression-live`  
-Owner: `mc-serve`  
+Task: `.trellis/tasks/12-09-mc-settings-serving`
+Branch: `feat/media-compression-live`
+Owner: `mc-serve`
 Result: implementation complete; all scoped tests pass in GitHub Actions.
 
 ## Files changed
@@ -33,18 +33,18 @@ Every implementation commit was pushed to `origin/feat/media-compression-live` w
 
 ## CI verification
 
-Latest completed integration run verified immediately before this report:
+Latest completed code-bearing integration run verified immediately before finalizing this report (a report-only follow-up commit does not change runtime code):
 
-- Run: [Build and release #48257966553](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48257966553)
-- Commit: `24f55b4f46890aa0549ce1e9b97a593da2bfa47c` (includes all four implementation commits above).
+- Run: [Build and release #48259830196](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48259830196)
+- Commit: `48dd611dc357a4774f0293a4d4746256b5ea22ae` (includes all four implementation commits above).
 - Overall result: **success**.
-- `test`: **success**, 115 server tests passed, 0 failed. The three owned suites account for 71 tests (27 image-route, 30 media-sniff, 14 settings).
-- `web`: **success**, production build passed; 30 browser media tests passed, 0 failed.
+- `test`: **success**, 118 server tests passed, 0 failed. The three owned suites account for 71 tests (27 image-route, 30 media-sniff, 14 settings).
+- `web`: **success**, production build passed; 32 browser media tests passed, 0 failed; real WASM/HEIC Chromium smoke checks passed in dev, production and isolated production modes.
 - `image`: skipped as designed for a non-version-tag branch push.
 
 Verification used `gh run list --branch feat/media-compression-live --limit 5`, `gh run watch <id> --exit-status`, and remote run/log inspection only. No local tests, builds, dev servers, Docker commands or database migrations were run.
 
-An intermediate integration run [#48257080636](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48257080636) failed in `server/test/upload.test.js:289` (mc-upload ownership; expected 400, actual 200). No owned suite failed. mc-upload corrected its mount-key database mock in `fae9aca`, and the subsequent integration runs passed. No cross-owner fix remains outstanding from that failure.
+An intermediate integration run [#48257080636](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48257080636) failed in `server/test/upload.test.js:289` (mc-upload ownership; expected 400, actual 200). No owned suite failed. mc-upload corrected its mount-key database mock in `fae9aca`, and the subsequent integration runs passed. Another intermediate run [#48259542942](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48259542942) failed due to a relative import in mc-pipe's `web/src/lib/media/__tests__/motionParity.test.js`; mc-pipe corrected it in `48dd611`. Both failures were inspected through `gh run view <id> --log-failed`; no cross-owner files were edited and neither failure remains outstanding.
 
 ## Deployment / remaining limitations
 
