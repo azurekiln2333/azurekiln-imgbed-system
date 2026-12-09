@@ -1,4 +1,4 @@
-export const imageUrl = key => `${window.location.origin}/img/${encodeURIComponent(key)}`
+export const imageUrl = (key, variant) => `${window.location.origin}/img/${encodeURIComponent(key)}${variant ? `?variant=${encodeURIComponent(variant)}` : ''}`
 
 export async function request(path, { method = 'GET', body, auth = true } = {}) {
   const headers = {}
