@@ -46,6 +46,14 @@ jobs:
         run: |
           cd web
           npm run test:unit
+      - name: Verify WASM codecs in Chromium
+        timeout-minutes: 12
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libheif-examples libheif-plugin-x265
+          cd web
+          npx playwright install --with-deps chromium
+          node src/lib/media/__tests__/browserSmoke.mjs
 
   image:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

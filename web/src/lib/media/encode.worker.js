@@ -8,7 +8,8 @@ self.onmessage = async ({ data }) => {
   try {
     if (!['avif', 'webp'].includes(task)) throw new Error('不支持的编码格式')
     const size = fitInside(width, height, maxEdge)
-    let image = new ImageData(new Uint8ClampedArray(pixels), width, height)
+    const rgba = pixels instanceof Uint8ClampedArray ? pixels : new Uint8ClampedArray(pixels)
+    let image = new ImageData(rgba, width, height)
     if (size.width !== width || size.height !== height) {
       image = await resize(image, { ...size, method: 'lanczos3' })
     }

@@ -49,9 +49,14 @@ export function createWorkerEncoder({ workerFactory = nativeWorker, timeout = EN
     }
     worker.onerror = event => {
       event.preventDefault?.()
-      settle(new Error(event.message || '图片编码 Worker 已中断'))
+      const error = new Error(event.message || '图片编码 Worker 已中断')
+      if (active) settle(error)
+      else terminate()
     }
-    worker.onmessageerror = () => settle(new Error('图片编码 Worker 通信失败'))
+    worker.onmessageerror = () => {
+      if (active) settle(new Error('图片编码 Worker 通信失败'))
+      else terminate()
+    }
     return worker
   }
 

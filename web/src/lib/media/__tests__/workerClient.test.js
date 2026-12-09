@@ -84,6 +84,17 @@ test('concurrent requests are queued rather than overwriting the active promise'
   await assert.rejects(encoder.encode(pixels, { format: 'avif' }), /已关闭/)
 })
 
+test('an idle worker crash is discarded before the next encode', async () => {
+  const { encoder, workers } = harness((worker, message) => queueMicrotask(() => reply(worker, message)))
+  try {
+    await encoder.encode(pixels, { format: 'avif' })
+    workers[0].onerror({ message: 'idle worker crash' })
+    assert.equal(workers[0].terminated, true)
+    await encoder.encode(pixels, { format: 'webp' })
+    assert.equal(workers.length, 2)
+  } finally { encoder.dispose() }
+})
+
 test('dispose cancels an in-flight request and clears its timeout', async () => {
   const { encoder, workers } = harness(() => {})
   const pending = encoder.encode(pixels, { format: 'avif' })
