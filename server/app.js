@@ -11,6 +11,7 @@ const { createImageRouter } = require('./routes/images');
 const { createProviderRouter } = require('./routes/providers');
 const { createUserRouter } = require('./routes/users');
 const { createTokenRouter } = require('./routes/tokens');
+const { createSettingsRouter } = require('./routes/settings');
 
 const CONFIG = {
     port: process.env.PORT || 4000,
@@ -55,6 +56,7 @@ let db;
     app.use('/api', createProviderRouter(db, auth));
     app.use('/api', createUserRouter(db, auth));
     app.use('/api', createTokenRouter(db, auth));
+    app.use('/api', createSettingsRouter(db, auth));
 
     app.listen(CONFIG.port, '127.0.0.1', () => {
         console.log(`图床服务已启动: http://127.0.0.1:${CONFIG.port}`);
