@@ -53,9 +53,9 @@ Every implementation chunk was explicitly staged by filename, committed separate
 
 ## Latest verified CI
 
-- Run: <https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48259830196>
-- Verified commit: `48dd611dc357a4774f0293a4d4746256b5ea22ae` (all implementation changes).
-- Overall result: **success**, checked with `gh run watch 48259830196 --exit-status`.
+- Run: <https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48260722812>
+- Verified commit: `8d1a72a098adb4ac55e659fdf3022da535f9c578` (all implementation changes plus the first report commit).
+- Overall result: **success**, checked with `gh run watch 48260722812 --exit-status`.
 - `web`: **success** — production build, **32/32** media unit tests, and all three real-browser smoke modes.
 - `test`: **success** — **118/118** server tests, including other owners' integration changes.
 - `image`: skipped, as expected for a branch push rather than a version tag.
