@@ -5,7 +5,7 @@
     "main": "app.js",
     "scripts": {
         "start": "node app.js",
-        "dev": "nodemon app.js",
+        "dev": "node app.js",
         "test": "node --test"
     },
     "dependencies": {
@@ -19,9 +19,7 @@
         "mysql2": "^3.9.0",
         "sharp": "^0.35.6"
     },
-    "devDependencies": {
-        "nodemon": "^3.1.0"
-    },
+    "devDependencies": {},,
     "overrides": {
         "minimatch": "11.0.12",
         "qs": "6.17.1"
