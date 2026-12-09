@@ -79,6 +79,7 @@ async function playLive() {
   try {
     await video.play()
     if (version === playVersion) livePlaying.value = true
+    else if (!hasSelectedLive.value || liveVideo.value !== video) video.pause()
   } catch {
     if (version === playVersion) {
       livePlaying.value = false
@@ -251,7 +252,7 @@ onUnmounted(() => { stopLive(); document.removeEventListener('keydown', onKeydow
       <div class="absolute inset-0 bg-black/60 backdrop-blur-sm" @click="closeModal"></div>
       <div class="absolute inset-2 lg:inset-10 bg-surface rounded-lg shadow-2xl overflow-hidden flex flex-col lg:flex-row">
         <div
-          class="h-[35vh] min-h-[200px] lg:h-auto lg:flex-1 lg:min-h-0 bg-surface-container-low flex items-center justify-center p-2 lg:p-6 relative group"
+          class="h-[35vh] min-h-[200px] lg:h-auto lg:flex-1 lg:min-h-0 bg-surface-container-low flex items-center justify-center p-2 lg:p-6 relative group min-w-0"
           @pointerenter="hoverLive"
           @pointerdown="scheduleLive"
           @pointerup="stopLive"
@@ -278,7 +279,7 @@ onUnmounted(() => { stopLive(); document.removeEventListener('keydown', onKeydow
             <div>
               <h3 class="text-base font-bold break-all">{{ selected.original_name || selected.image_key }}</h3>
               <div class="mt-2 flex gap-2">
-                <textarea v-model="description" rows="2" placeholder="添加描述..." class="flex-1 bg-surface-container-highest border-none rounded-lg px-3 py-2 text-sm resize-none"></textarea>
+                <textarea v-model="description" rows="2" placeholder="添加描述..." aria-label="图片描述" class="min-w-0 flex-1 bg-surface-container-highest border-none rounded-lg px-3 py-2 text-sm resize-none"></textarea>
                 <button :disabled="actionBusy" class="self-end px-3 py-2 bg-primary/10 text-primary rounded-lg text-xs font-bold disabled:opacity-50" @click="saveDescription">保存</button>
               </div>
             </div>

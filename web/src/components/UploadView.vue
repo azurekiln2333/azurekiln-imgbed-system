@@ -29,7 +29,11 @@ const warningLabels = {
   kept_original_smaller: '原图更小，保留原图',
   downscaled_for_memory: '图片过大，已缩小分辨率',
   archive_stored_original: 'JXL 转换不可用，已保存原图',
-  archive_disabled: '管理员已关闭存档'
+  archive_disabled: '管理员已关闭存档',
+  thumb_failed: '缩略图生成失败，画廊将显示展示图',
+  thumb_too_large: '缩略图超过大小限制，已跳过',
+  server_transcode_failed: '服务端转码失败，已保留原图',
+  compression_schema_unavailable: '数据库尚未升级，仅保存展示图，存档与动态视频未保留'
 }
 const uploadOptions = computed(() => resolveUploadOptions(policy.value, userChoice))
 const linkEntries = computed(() => [
@@ -197,7 +201,7 @@ async function startUpload() {
     for (const item of queue.value) {
       if (disposed) break
       if (item.status === 'success') continue
-      Object.assign(item, { status: 'processing', stage: 'detect', progress: 0, speed: '', outputSize: null, error: '', warnings: [], result: null })
+      Object.assign(item, { status: 'processing', stage: 'detect', progress: 0, speed: '', outputSize: null, isLive: false, liveKept: false, error: '', warnings: [], result: null })
       try {
         const prepared = await prepareUpload(item.file, currentPolicy, options, progress => {
           if (disposed) return
@@ -255,22 +259,25 @@ onUnmounted(() => {
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
       <div class="lg:col-span-7 space-y-4">
         <div class="bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-4 sm:p-5">
-          <div
-            class="border-2 border-dashed border-outline-variant/60 rounded-lg px-4 py-8 sm:py-10 flex flex-col items-center justify-center text-center cursor-pointer transition-colors hover:border-primary/60 hover:bg-surface-container-low"
+        <button
+            type="button"
+            :disabled="busy"
+            class="w-full border-2 border-dashed border-outline-variant/60 rounded-lg px-4 py-8 sm:py-10 flex flex-col items-center justify-center text-center cursor-pointer transition-colors hover:border-primary/60 hover:bg-surface-container-low disabled:opacity-50"
+            aria-label="选择图片或拖拽上传"
             @dragover.prevent
             @drop="onDrop"
             @click="fileInput.click()"
           >
-            <input ref="fileInput" type="file" class="hidden" :accept="ACCEPT_ATTR" :disabled="busy" aria-label="选择上传图片" multiple @click.stop @change="addFiles($event.target.files)" />
             <span class="w-12 h-12 rounded-lg bg-primary/10 flex items-center justify-center mb-3"><span class="material-symbols-outlined text-2xl text-primary">cloud_upload</span></span>
-            <p class="text-base font-bold text-on-surface">将图片拖拽到此处</p>
-            <p class="text-sm text-on-surface-variant mt-1 mb-4">支持 JPG、PNG、WebP、AVIF、HEIC / HEIF、GIF、SVG、BMP、JXL，单张最大 50MB</p>
+            <span class="text-base font-bold text-on-surface">将图片拖拽到此处</span>
+            <span class="text-sm text-on-surface-variant mt-1 mb-4">支持 JPG、PNG、WebP、AVIF、HEIC / HEIF、GIF、SVG、BMP、JXL，单张最大 50MB</span>
             <span class="px-4 py-2 bg-primary text-white text-sm font-bold rounded-lg">选择文件</span>
-          </div>
+          </button>
+          <input ref="fileInput" type="file" class="hidden" :accept="ACCEPT_ATTR" :disabled="busy" aria-label="选择上传图片" multiple @change="addFiles($event.target.files)" />
         </div>
 
         <div class="bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-4 sm:p-5">
-          <div class="flex items-center justify-between gap-3 mb-3">
+          <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
             <h3 class="text-base font-bold">上传队列 <span class="text-xs font-mono font-normal text-on-surface-variant">{{ queue.length }} 个文件</span></h3>
             <div class="flex items-center gap-2">
               <button type="button" :disabled="busy || !queue.length" class="px-3 py-1.5 text-xs font-bold text-on-surface-variant bg-surface-container-high rounded-lg disabled:opacity-50" @click="clearQueue">清空队列</button>
