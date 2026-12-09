@@ -11,9 +11,11 @@ RUN npm run build
 FROM node:${NODE_VERSION}-bookworm-slim AS runtime
 
 # Debian nginx serves the console and proxies /api and /img to the local Node
-# process. Drop the distro default site and stream logs into docker logs.
+# process. cjxl losslessly archives original JPEG bitstreams (PNG/GIF use -d 0).
+# Drop the distro default site and stream logs into docker logs.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends nginx \
+    && apt-get install -y --no-install-recommends nginx libjxl-tools \
+    && command -v cjxl \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/nginx/sites-enabled/default /etc/nginx/sites-available/default \
     && ln -sf /dev/stdout /var/log/nginx/access.log \
