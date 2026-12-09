@@ -3,261 +3,295 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const express = require('express');
 const jwt = require('jsonwebtoken');
+const { readFile } = require('node:fs/promises');
+const { join } = require('node:path');
 const { createTokenRouter } = require('../routes/tokens');
-const { authMiddleware } = require('../middleware/auth');
+const { authMiddleware, parseTokenScopes } = require('../middleware/auth');
+const { requireScope } = require('../middleware/scope');
 
 const CONFIG = { jwtSecret: 'test_secret', jwtExpires: '1h' };
-
+const ALL_SCOPES = ['read', 'upload', 'write'];
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
+const jwtToken = (id = 'uid_1', role = 'user') => jwt.sign({ id, username: 'alice', role }, CONFIG.jwtSecret, { expiresIn: '1h' });
+const headers = (token = jwtToken()) => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${token}` });
 
-function createDb({ tokens = [], users = [] } = {}) {
-    const state = { tokens, users, statements: [] };
-    let autoId = tokens.length;
+function storedToken(id = 1, scopes = 'upload,read,write', userId = 'uid_1') {
+    return {
+        id, user_id: userId, name: `token ${id}`, token_hash: sha256(`img_token_${id}`),
+        token_prefix: 'img_toke', scopes, status: 1, last_used_at: null, created_at: '2024-01-01T00:00:00.000Z',
+    };
+}
 
-    state.query = async (sql, params = []) => {
-        state.statements.push({ sql, params });
-
+function createDb({ tokens = [], users = [{ id: 'uid_1', username: 'alice', role: 'user', status: 1 }], legacy = false, fail = null } = {}) {
+    const db = { tokens: tokens.map(row => ({ ...row })), users, statements: [], legacy, fail };
+    let autoId = Math.max(0, ...tokens.map(row => Number(row.id)));
+    db.query = async (sql, params = []) => {
+        db.statements.push({ sql, params });
+        if (db.fail) { const error = db.fail(sql, params); if (error) throw error; }
+        if (db.legacy && /\bscopes\b/.test(sql)) throw Object.assign(new Error('Unknown column scopes'), { code: 'ER_BAD_FIELD_ERROR' });
+        if (/^\s*INSERT INTO user_api_tokens/i.test(sql)) {
+            const [userId, name, hash, prefix, scopes] = params;
+            const row = { ...storedToken(++autoId, scopes, userId), name, token_hash: hash, token_prefix: prefix };
+            db.tokens.push(row);
+            return [{ insertId: row.id, affectedRows: 1 }];
+        }
+        if (/^\s*UPDATE user_api_tokens SET last_used_at/.test(sql)) {
+            const row = db.tokens.find(token => String(token.id) === String(params[0]));
+            if (row) row.last_used_at = '2024-01-02T00:00:00.000Z';
+            return [{ affectedRows: row ? 1 : 0 }];
+        }
+        if (/^\s*UPDATE user_api_tokens SET/.test(sql)) {
+            assert.match(sql, /WHERE id = \? AND user_id = \?/);
+            const [id, userId] = params.slice(-2);
+            const row = db.tokens.find(token => String(token.id) === String(id) && token.user_id === userId);
+            if (!row) return [{ affectedRows: 0 }];
+            const fields = sql.match(/SET (.*?) WHERE/)[1].split(',').map(field => field.split('=')[0].trim());
+            fields.forEach((field, index) => { assert.ok(['status', 'scopes'].includes(field)); row[field] = params[index]; });
+            return [{ affectedRows: 1 }];
+        }
+        if (/^\s*DELETE FROM user_api_tokens/.test(sql)) {
+            assert.match(sql, /WHERE id = \? AND user_id = \?/);
+            const index = db.tokens.findIndex(row => String(row.id) === String(params[0]) && row.user_id === params[1]);
+            if (index === -1) return [{ affectedRows: 0 }];
+            db.tokens.splice(index, 1);
+            return [{ affectedRows: 1 }];
+        }
         if (/FROM user_api_tokens/.test(sql) && /token_hash = \?/.test(sql)) {
-            const row = state.tokens.find(item => item.token_hash === params[0] && Number(item.status) === 1);
-            if (!row) return [[]];
-            const user = state.users.find(item => item.id === row.user_id);
-            return [[{
-                id: row.id,
-                user_id: row.user_id,
-                username: user ? user.username : null,
-                role: user ? user.role : null,
-                status: user ? user.status : 0,
-            }]];
+            const token = db.tokens.find(row => row.token_hash === params[0] && Number(row.status) === 1);
+            if (!token) return [[]];
+            const user = db.users.find(row => row.id === token.user_id);
+            if (!user) return [[]];
+            const row = { id: token.id, user_id: token.user_id, username: user.username, role: user.role, status: user.status };
+            if (/t\.scopes/.test(sql)) row.scopes = token.scopes;
+            return [[row]];
         }
         if (/FROM user_api_tokens/.test(sql) && /WHERE id = \?/.test(sql)) {
-            return [state.tokens.filter(item => String(item.id) === String(params[0]))];
+            assert.match(sql, /AND user_id = \?/);
+            return [db.tokens.filter(row => String(row.id) === String(params[0]) && row.user_id === params[1])];
         }
-        if (/FROM user_api_tokens/.test(sql)) {
-            return [state.tokens.filter(item => item.user_id === params[0]).map(item => ({ ...item }))];
+        if (/FROM user_api_tokens/.test(sql) && /WHERE user_id = \?/.test(sql)) {
+            return [db.tokens.filter(row => row.user_id === params[0]).map(row => ({ ...row }))];
         }
-        return [{}];
+        throw new Error(`Unexpected SQL: ${sql}`);
     };
-
-    state.insert = async (sql, params) => {
-        const [userId, name, tokenHash, tokenPrefix] = params;
-        autoId += 1;
-        state.tokens.push({
-            id: autoId, user_id: userId, name, token_hash: tokenHash,
-            token_prefix: tokenPrefix, status: 1, last_used_at: null,
-            created_at: '2024-01-01T00:00:00.000Z',
-        });
-        return [{ insertId: autoId, affectedRows: 1 }];
-    };
-
-    return state;
+    return db;
 }
 
-function makeDb(db) {
-    return {
-        query: async (sql, params) => {
-            if (/^\s*INSERT INTO user_api_tokens/i.test(sql)) return db.insert(sql, params);
-            if (/^\s*UPDATE user_api_tokens SET status/.test(sql)) {
-                const row = db.tokens.find(item => String(item.id) === String(params[1]) && item.user_id === params[2]);
-                if (!row) return [{ affectedRows: 0 }];
-                row.status = params[0];
-                db.statements.push({ sql, params });
-                return [{ affectedRows: 1 }];
-            }
-            if (/^\s*DELETE FROM user_api_tokens/.test(sql)) {
-                const index = db.tokens.findIndex(item => String(item.id) === String(params[0]) && item.user_id === params[1]);
-                if (index === -1) return [{ affectedRows: 0 }];
-                db.tokens.splice(index, 1);
-                db.statements.push({ sql, params });
-                return [{ affectedRows: 1 }];
-            }
-            if (/^\s*UPDATE user_api_tokens SET last_used_at/.test(sql)) {
-                const row = db.tokens.find(item => String(item.id) === String(params[0]));
-                if (row) row.last_used_at = '2024-01-02T00:00:00.000Z';
-                db.statements.push({ sql, params });
-                return [{ affectedRows: row ? 1 : 0 }];
-            }
-            return db.query(sql, params);
-        },
-    };
-}
-
-async function startApp(app, prefix = '/api') {
-    const server = await new Promise(resolve => {
-        const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
-    });
-    return { server, base: `http://127.0.0.1:${server.address().port}${prefix}` };
-}
-
-function buildApp(db) {
+async function startApp(t, db) {
     const app = express();
-    app.use(express.json());
-    app.use('/api', createTokenRouter(db, authMiddleware(CONFIG, db)));
-    return app;
+    app.use(express.json({ strict: false }));
+    const auth = authMiddleware(CONFIG, db);
+    app.use('/api', createTokenRouter(db, auth));
+    app.get('/probe', auth, (req, res) => res.json({ user: req.user, type: req.authType, scopes: [...req.scopes].sort() }));
+    for (const scope of ['upload', 'read', 'write']) app.get(`/probe/${scope}`, auth, requireScope(scope), (_req, res) => res.json({ ok: true }));
+    const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    return `http://127.0.0.1:${server.address().port}`;
 }
 
-const userToken = () => jwt.sign({ id: 'uid_1', username: 'alice', role: 'user' }, CONFIG.jwtSecret, { expiresIn: '1h' });
-
-test('creating a token returns plaintext once and stores only its sha256 hash', async () => {
+test('creating defaults to upload only, returns plaintext once and stores only its sha256 hash', async t => {
     const db = createDb();
-    const app = buildApp(makeDb(db));
-    const { server, base } = await startApp(app);
-    try {
-        const response = await fetch(`${base}/tokens`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userToken()}` },
-            body: JSON.stringify({ name: 'CI 上传' }),
-        });
-        assert.equal(response.status, 200);
-        const body = await response.json();
-        assert.ok(body.token && body.token.length > 20);
-        assert.equal(body.data.name, 'CI 上传');
-        assert.equal(body.data.status, 1);
-        assert.equal(body.token_hash, undefined);
-
-        const stored = db.tokens[0];
-        assert.equal(stored.token_hash, sha256(body.token));
-        assert.notEqual(stored.token_hash, body.token);
-        assert.equal(stored.token_prefix, body.token.slice(0, 8));
-
-        const list = await fetch(`${base}/tokens`, { headers: { Authorization: `Bearer ${userToken()}` } });
-        const listBody = await list.json();
-        assert.equal(listBody.data.length, 1);
-        assert.equal(listBody.data[0].token, undefined);
-        assert.equal(listBody.data[0].token_hash, undefined);
-    } finally {
-        await new Promise(resolve => server.close(resolve));
-    }
+    const base = await startApp(t, db);
+    const response = await fetch(`${base}/api/tokens`, { method: 'POST', headers: headers(), body: JSON.stringify({ name: ' CI 上传 ' }) });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.match(body.token, /^img_[a-f0-9]{48}$/);
+    assert.equal(body.data.name, 'CI 上传');
+    assert.equal(body.data.status, 1);
+    assert.deepEqual(body.data.scopes, ['upload']);
+    assert.equal(body.token_hash, undefined);
+    assert.equal(db.tokens[0].token_hash, sha256(body.token));
+    assert.notEqual(db.tokens[0].token_hash, body.token);
+    assert.equal(db.tokens[0].token_prefix, body.token.slice(0, 8));
+    assert.equal(db.tokens[0].scopes, 'upload');
+    const list = await (await fetch(`${base}/api/tokens`, { headers: headers() })).json();
+    assert.equal(list.data.length, 1);
+    assert.deepEqual(list.data[0].scopes, ['upload']);
+    assert.equal(list.data[0].token, undefined);
+    assert.equal(list.data[0].token_hash, undefined);
+    assert.equal((await fetch(`${base}/probe/upload`, { headers: headers(body.token) })).status, 200);
+    assert.equal((await fetch(`${base}/probe/read`, { headers: headers(body.token) })).status, 403);
+    assert.equal((await fetch(`${base}/probe/write`, { headers: headers(body.token) })).status, 403);
 });
 
-test('token list, status toggle and delete are scoped to the owner', async () => {
-    const db = createDb({
-        tokens: [
-            { id: 1, user_id: 'uid_1', name: 'mine', token_hash: sha256('a'), token_prefix: 'img_a', status: 1, last_used_at: null, created_at: 'x' },
-            { id: 2, user_id: 'uid_2', name: 'other', token_hash: sha256('b'), token_prefix: 'img_b', status: 1, last_used_at: null, created_at: 'x' },
-        ],
-    });
-    const app = buildApp(makeDb(db));
-    const { server, base } = await startApp(app);
-    const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${userToken()}` };
-    try {
-        const list = await (await fetch(`${base}/tokens`, { headers: auth })).json();
-        assert.deepEqual(list.data.map(item => item.id), [1]);
-
-        const forbidden = await fetch(`${base}/tokens/2`, { method: 'PUT', headers: auth, body: JSON.stringify({ status: 0 }) });
-        assert.equal(forbidden.status, 404);
-
-        const ok = await fetch(`${base}/tokens/1`, { method: 'PUT', headers: auth, body: JSON.stringify({ status: 0 }) });
-        assert.equal(ok.status, 200);
-        assert.equal(db.tokens.find(item => item.id === 1).status, 0);
-
-        const bad = await fetch(`${base}/tokens/1`, { method: 'PUT', headers: auth, body: JSON.stringify({ status: 5 }) });
-        assert.equal(bad.status, 400);
-
-        const denied = await fetch(`${base}/tokens/2`, { method: 'DELETE', headers: auth });
-        assert.equal(denied.status, 404);
-
-        const removed = await fetch(`${base}/tokens/1`, { method: 'DELETE', headers: auth });
-        assert.equal(removed.status, 200);
-        assert.equal(db.tokens.some(item => item.id === 1), false);
-        assert.equal(db.tokens.some(item => item.id === 2), true);
-    } finally {
-        await new Promise(resolve => server.close(resolve));
-    }
-});
-
-test('api token authenticates requests and updates last_used_at', async () => {
-    const raw = 'img_plaintext_token_value';
-    const db = createDb({
-        tokens: [{ id: 7, user_id: 'uid_1', name: 'ci', token_hash: sha256(raw), token_prefix: 'img_plai', status: 1, last_used_at: null }],
-        users: [{ id: 'uid_1', username: 'alice', role: 'user', status: 1 }],
-    });
-    const auth = authMiddleware(CONFIG, makeDb(db));
-    const app = express();
-    let seen;
-    app.get('/probe', auth, (req, res) => { seen = { user: req.user, type: req.authType }; res.json({ ok: true }); });
-
-    const { server, base } = await startApp(app, '');
-    try {
-        const response = await fetch(`${base}/probe`, { headers: { Authorization: `Bearer ${raw}` } });
-        assert.equal(response.status, 200);
-        assert.equal(seen.type, 'token');
-        assert.equal(seen.user.id, 'uid_1');
-        assert.equal(seen.user.username, 'alice');
-        assert.equal(db.tokens[0].last_used_at, '2024-01-02T00:00:00.000Z');
-    } finally {
-        await new Promise(resolve => server.close(resolve));
-    }
-});
-
-test('disabled or unknown api tokens are rejected while jwt keeps working', async () => {
-    const db = createDb({
-        tokens: [{ id: 8, user_id: 'uid_1', name: 'off', token_hash: sha256('img_disabled'), token_prefix: 'img_disa', status: 0 }],
-        users: [{ id: 'uid_1', username: 'alice', role: 'user', status: 1 }],
-    });
-    const auth = authMiddleware(CONFIG, makeDb(db));
-    const app = express();
-    app.get('/probe', auth, (req, res) => res.json({ type: req.authType }));
-
-    const { server, base } = await startApp(app, '');
-    try {
-        const disabled = await fetch(`${base}/probe`, { headers: { Authorization: 'Bearer img_disabled' } });
-        assert.equal(disabled.status, 401);
-
-        const unknown = await fetch(`${base}/probe`, { headers: { Authorization: 'Bearer img_nope' } });
-        assert.equal(unknown.status, 401);
-
-        const noHeader = await fetch(`${base}/probe`);
-        assert.equal(noHeader.status, 401);
-
-        const viaJwt = await fetch(`${base}/probe`, { headers: { Authorization: `Bearer ${userToken()}` } });
-        assert.equal(viaJwt.status, 200);
-        assert.equal((await viaJwt.json()).type, 'jwt');
-    } finally {
-        await new Promise(resolve => server.close(resolve));
-    }
-});
-
-test('api tokens cannot use token management endpoints', async () => {
-    const raw = 'img_manage_blocked';
-    const db = createDb({
-        tokens: [{ id: 9, user_id: 'uid_1', name: 'ci', token_hash: sha256(raw), token_prefix: 'img_mana', status: 1, last_used_at: null }],
-        users: [{ id: 'uid_1', username: 'alice', role: 'user', status: 1 }],
-    });
-    const app = buildApp(makeDb(db));
-    const { server, base } = await startApp(app);
-    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${raw}` };
-    try {
-        const list = await fetch(`${base}/tokens`, { headers });
-        assert.equal(list.status, 403);
-
-        const create = await fetch(`${base}/tokens`, { method: 'POST', headers, body: JSON.stringify({ name: 'x' }) });
-        assert.equal(create.status, 403);
-
-        const toggle = await fetch(`${base}/tokens/9`, { method: 'PUT', headers, body: JSON.stringify({ status: 0 }) });
-        assert.equal(toggle.status, 403);
-
-        const remove = await fetch(`${base}/tokens/9`, { method: 'DELETE', headers });
-        assert.equal(remove.status, 403);
-
-        assert.equal(db.tokens[0].status, 1);
-    } finally {
-        await new Promise(resolve => server.close(resolve));
-    }
-});
-
-test('creating a token without a name is rejected', async () => {
+test('create scopes are validated, deduplicated, sorted and returned as an array', async t => {
     const db = createDb();
-    const app = buildApp(makeDb(db));
-    const { server, base } = await startApp(app);
-    try {
-        const response = await fetch(`${base}/tokens`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userToken()}` },
-            body: JSON.stringify({ name: '   ' }),
-        });
-        assert.equal(response.status, 400);
-        assert.equal(db.tokens.length, 0);
-    } finally {
-        await new Promise(resolve => server.close(resolve));
+    const base = await startApp(t, db);
+    const response = await fetch(`${base}/api/tokens`, { method: 'POST', headers: headers(), body: JSON.stringify({ name: 'all', scopes: ['write', 'upload', 'read', 'write'] }) });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).data.scopes, ALL_SCOPES);
+    assert.equal(db.tokens[0].scopes, 'read,upload,write');
+    for (const scope of ['read', 'write', 'upload']) {
+        const single = await fetch(`${base}/api/tokens`, { method: 'POST', headers: headers(), body: JSON.stringify({ name: scope, scopes: [scope] }) });
+        assert.equal(single.status, 200);
+        assert.deepEqual((await single.json()).data.scopes, [scope]);
     }
+});
+
+test('invalid create scopes and names never reach storage', async t => {
+    const db = createDb();
+    const base = await startApp(t, db);
+    for (const body of [
+        { name: ' ' }, { name: 'x'.repeat(51) },
+        ...[[], null, '', 'upload', {}, true, [null], [1], ['UPLOAD'], ['admin'], ['upload', 'bad']].map(scopes => ({ name: 'bad', scopes })),
+    ]) {
+        const response = await fetch(`${base}/api/tokens`, { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+        assert.equal(response.status, 400, JSON.stringify(body));
+        assert.match((await response.json()).error, /[\u4e00-\u9fff]/);
+    }
+    assert.equal(db.tokens.length, 0);
+    assert.equal(db.statements.length, 0);
+});
+
+test('list, scope edit, status toggle and delete stay scoped to the owner', async t => {
+    const db = createDb({ tokens: [storedToken(1), storedToken(2, 'read', 'uid_2')] });
+    const base = await startApp(t, db);
+    const list = await (await fetch(`${base}/api/tokens`, { headers: headers() })).json();
+    assert.deepEqual(list.data.map(row => row.id), [1]);
+    assert.deepEqual(list.data[0].scopes, ALL_SCOPES);
+    for (const body of [{ status: 0 }, { scopes: ['read'] }, { status: 0, scopes: ['read'] }]) {
+        assert.equal((await fetch(`${base}/api/tokens/2`, { method: 'PUT', headers: headers(), body: JSON.stringify(body) })).status, 404);
+    }
+    const edit = await fetch(`${base}/api/tokens/1`, { method: 'PUT', headers: headers(), body: JSON.stringify({ scopes: ['write', 'read', 'write'] }) });
+    assert.equal(edit.status, 200);
+    assert.equal(db.tokens[0].scopes, 'read,write');
+    assert.equal(db.tokens[0].status, 1);
+    assert.equal((await fetch(`${base}/api/tokens/1`, { method: 'PUT', headers: headers(), body: JSON.stringify({ status: 0 }) })).status, 200);
+    assert.equal(db.tokens[0].status, 0);
+    assert.equal(db.tokens[0].scopes, 'read,write');
+    assert.equal((await fetch(`${base}/api/tokens/1`, { method: 'PUT', headers: headers(), body: JSON.stringify({ status: '1', scopes: ['upload'] }) })).status, 200);
+    assert.equal(db.tokens[0].status, 1);
+    assert.equal(db.tokens[0].scopes, 'upload');
+    assert.equal((await fetch(`${base}/api/tokens/2`, { method: 'DELETE', headers: headers() })).status, 404);
+    assert.equal((await fetch(`${base}/api/tokens/1`, { method: 'DELETE', headers: headers() })).status, 200);
+    assert.deepEqual(db.tokens.map(row => row.id), [2]);
+    // An admin login still cannot edit another user's API tokens.
+    assert.equal((await fetch(`${base}/api/tokens/2`, { method: 'PUT', headers: headers(jwtToken('uid_admin', 'admin')), body: '{"scopes":["write"]}' })).status, 404);
+});
+
+test('PUT requires a valid status or nonempty scope subset, without partial updates on invalid input', async t => {
+    const db = createDb({ tokens: [storedToken()] });
+    const base = await startApp(t, db);
+    for (const body of [null, [], {}, { unknown: true }, { status: 5 }, { status: null }, { status: false }, { status: '' }, { scopes: [] }, { scopes: 'read' }, { scopes: ['read', 'bad'] }, { status: 0, scopes: [] }]) {
+        assert.equal((await fetch(`${base}/api/tokens/1`, { method: 'PUT', headers: headers(), body: JSON.stringify(body) })).status, 400, JSON.stringify(body));
+    }
+    assert.equal(db.tokens[0].status, 1);
+    assert.equal(db.tokens[0].scopes, 'upload,read,write');
+    assert.equal(db.statements.length, 0);
+});
+
+test('authentication parses stored scopes, ignores unknown values and updates last_used_at', async t => {
+    const db = createDb({ tokens: [storedToken(7, 'write, read,unknown,write')] });
+    const base = await startApp(t, db);
+    const response = await fetch(`${base}/probe`, { headers: headers('img_token_7') });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body, { user: { id: 'uid_1', username: 'alice', role: 'user', tokenId: 7 }, type: 'token', scopes: ['read', 'write'] });
+    assert.equal(db.tokens[0].last_used_at, '2024-01-02T00:00:00.000Z');
+    assert.equal((await fetch(`${base}/probe/upload`, { headers: headers('img_token_7') })).status, 403);
+    assert.equal((await fetch(`${base}/probe/read`, { headers: headers('img_token_7') })).status, 200);
+    assert.equal((await fetch(`${base}/probe/write`, { headers: headers('img_token_7') })).status, 200);
+});
+
+test('missing or malformed stored scopes never grant compatibility permissions without a schema error', async t => {
+    for (const value of [undefined, null, '', 'unknown', ['upload'], 1]) {
+        assert.deepEqual(parseTokenScopes(value), []);
+    }
+    const db = createDb({ tokens: [storedToken(1, undefined)] });
+    db.tokens[0].scopes = undefined;
+    const base = await startApp(t, db);
+    const response = await fetch(`${base}/probe/upload`, { headers: headers('img_token_1') });
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: '令牌缺少 upload 权限', code: 'insufficient_scope' });
+    assert.equal(db.statements.filter(row => /FROM user_api_tokens/.test(row.sql)).length, 1);
+});
+
+test('JWT sessions receive all scopes and do not query the API token table', async t => {
+    const db = createDb({ fail: () => new Error('must not query') });
+    const base = await startApp(t, db);
+    const body = await (await fetch(`${base}/probe`, { headers: headers() })).json();
+    assert.equal(body.type, 'jwt');
+    assert.deepEqual(body.scopes, ALL_SCOPES);
+    for (const scope of ALL_SCOPES) assert.equal((await fetch(`${base}/probe/${scope}`, { headers: headers() })).status, 200);
+    assert.equal(db.statements.length, 0);
+});
+
+test('disabled tokens, disabled users, missing users and invalid credentials are rejected', async t => {
+    const disabled = storedToken(1); disabled.status = 0;
+    const db = createDb({ tokens: [disabled, storedToken(2, 'read', 'uid_off'), storedToken(3, 'upload', 'uid_missing')], users: [{ id: 'uid_off', status: 0 }] });
+    const base = await startApp(t, db);
+    for (const raw of ['img_token_1', 'img_token_2', 'img_token_3', 'img_unknown', 'not-a-jwt']) {
+        assert.equal((await fetch(`${base}/probe`, { headers: headers(raw) })).status, 401);
+    }
+    assert.equal((await fetch(`${base}/probe`)).status, 401);
+    assert.equal(db.statements.some(row => /UPDATE/.test(row.sql)), false);
+});
+
+test('API tokens including admin-owned full-scope tokens cannot manage tokens', async t => {
+    const db = createDb({ tokens: [storedToken(9)], users: [{ id: 'uid_1', username: 'admin', role: 'admin', status: 1 }] });
+    const base = await startApp(t, db);
+    for (const [method, path, body] of [['GET', '/tokens'], ['POST', '/tokens', { name: 'x', scopes: ALL_SCOPES }], ['PUT', '/tokens/9', { scopes: ['upload'] }], ['DELETE', '/tokens/9']]) {
+        const response = await fetch(`${base}/api${path}`, { method, headers: headers('img_token_9'), ...(body ? { body: JSON.stringify(body) } : {}) });
+        assert.equal(response.status, 403);
+    }
+    assert.equal(db.tokens[0].scopes, 'upload,read,write');
+    assert.equal(db.statements.some(row => /INSERT|DELETE|SET scopes/.test(row.sql)), false);
+});
+
+test('legacy schema retries old auth/list SELECTs and grants full scopes while status/delete still work', async t => {
+    const db = createDb({ legacy: true, tokens: [storedToken()] });
+    const base = await startApp(t, db);
+    const response = await fetch(`${base}/probe`, { headers: headers('img_token_1') });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).scopes, ALL_SCOPES);
+    const authQueries = db.statements.filter(row => /token_hash = \?/.test(row.sql));
+    assert.equal(authQueries.length, 2);
+    assert.match(authQueries[0].sql, /t\.scopes/);
+    assert.doesNotMatch(authQueries[1].sql, /scopes/);
+    const list = await (await fetch(`${base}/api/tokens`, { headers: headers() })).json();
+    assert.deepEqual(list.data[0].scopes, ALL_SCOPES);
+    assert.equal((await fetch(`${base}/api/tokens/1`, { method: 'PUT', headers: headers(), body: '{"status":0}' })).status, 200);
+    assert.equal((await fetch(`${base}/probe`, { headers: headers('img_token_1') })).status, 401);
+    assert.equal((await fetch(`${base}/api/tokens/1`, { method: 'DELETE', headers: headers() })).status, 200);
+});
+
+test('legacy creation and scope changes require migration rather than silently issuing a full-scope token', async t => {
+    const db = createDb({ legacy: true, tokens: [storedToken()] });
+    const base = await startApp(t, db);
+    for (const [method, path, body] of [['POST', '/tokens', { name: 'limited' }], ['POST', '/tokens', { name: 'limited', scopes: ['read'] }], ['PUT', '/tokens/1', { scopes: ['upload'], status: 0 }]]) {
+        const response = await fetch(`${base}/api${path}`, { method, headers: headers(), body: JSON.stringify(body) });
+        assert.equal(response.status, 503);
+        const result = await response.json();
+        assert.equal(result.code, 'migration_required');
+        assert.match(result.error, /migrate-token-scopes\.sql/);
+    }
+    assert.equal(db.tokens.length, 1);
+    assert.equal(db.tokens[0].status, 1);
+    assert.equal(db.tokens[0].scopes, 'upload,read,write');
+    assert.equal(db.statements.filter(row => /INSERT/.test(row.sql)).length, 2);
+});
+
+test('real database failures never grant fallback permissions or retry unsafe mutations', async t => {
+    for (const code of ['ECONNREFUSED', 'ER_NO_SUCH_TABLE']) {
+        const db = createDb({ fail: () => Object.assign(new Error('offline'), { code }) });
+        const base = await startApp(t, db);
+        assert.equal((await fetch(`${base}/probe`, { headers: headers('img_token_1') })).status, 401);
+        assert.equal(db.statements.length, 1);
+        for (const [method, path, body] of [['GET', '/tokens'], ['POST', '/tokens', { name: 'x' }], ['PUT', '/tokens/1', { scopes: ['read'] }], ['DELETE', '/tokens/1']]) {
+            const response = await fetch(`${base}/api${path}`, { method, headers: headers(), ...(body ? { body: JSON.stringify(body) } : {}) });
+            assert.equal(response.status, 500);
+        }
+        assert.equal(db.statements.length, 5);
+    }
+});
+
+test('the incremental migration and fresh database use the same additive scope DDL', async () => {
+    const [migration, schema] = await Promise.all([
+        readFile(join(__dirname, '../migrate-token-scopes.sql'), 'utf8'),
+        readFile(join(__dirname, '../database.sql'), 'utf8'),
+    ]);
+    const ddl = "ALTER TABLE user_api_tokens\n  ADD COLUMN scopes varchar(64) NOT NULL DEFAULT 'upload,read,write' COMMENT '逗号分隔: upload,read,write';";
+    assert.ok(migration.includes(ddl));
+    assert.ok(schema.includes(ddl));
+    assert.match(migration, /USE image_azurekiln_cn;/);
 });

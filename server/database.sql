@@ -145,3 +145,7 @@ ALTER TABLE image_images
   ADD COLUMN `process_mode` varchar(16) DEFAULT NULL COMMENT 'client|server|none',
   ADD COLUMN `width` int(11) unsigned DEFAULT NULL,
   ADD COLUMN `height` int(11) unsigned DEFAULT NULL;
+
+-- API 令牌权限（已有数据库请单独执行 migrate-token-scopes.sql，一次即可）
+ALTER TABLE user_api_tokens
+  ADD COLUMN scopes varchar(64) NOT NULL DEFAULT 'upload,read,write' COMMENT '逗号分隔: upload,read,write';

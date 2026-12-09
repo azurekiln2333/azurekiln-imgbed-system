@@ -1,25 +1,33 @@
 const { Router } = require('express');
 const crypto = require('crypto');
+const { hashToken, TOKEN_SCOPES, parseTokenScopes } = require('../middleware/auth');
 
 const TOKEN_PREFIX_LENGTH = 8;
-
-function hashToken(token) {
-    return crypto.createHash('sha256').update(token).digest('hex');
-}
+const VIEW_FIELDS = 'id, name, token_prefix, status, last_used_at, created_at';
 
 function generateToken() {
     return `img_${crypto.randomBytes(24).toString('hex')}`;
 }
 
-function toView(row) {
+function validateScopes(input) {
+    if (!Array.isArray(input) || !input.length || input.some(scope => !TOKEN_SCOPES.includes(scope))) return null;
+    return [...new Set(input)].sort();
+}
+
+function toView(row, legacy = false) {
     return {
         id: row.id,
         name: row.name,
         token_prefix: row.token_prefix,
         status: Number(row.status),
+        scopes: legacy ? [...TOKEN_SCOPES].sort() : parseTokenScopes(row.scopes),
         last_used_at: row.last_used_at,
         created_at: row.created_at,
     };
+}
+
+function migrationRequired(res) {
+    return res.status(503).json({ error: '令牌权限字段尚未升级，请先执行 migrate-token-scopes.sql', code: 'migration_required' });
 }
 
 function createTokenRouter(db, authMiddleware) {
@@ -35,12 +43,22 @@ function createTokenRouter(db, authMiddleware) {
 
     router.get('/tokens', jwtOnly, async (req, res) => {
         try {
-            const [rows] = await db.query(
-                `SELECT id, name, token_prefix, status, last_used_at, created_at
-                 FROM user_api_tokens WHERE user_id = ? ORDER BY id DESC`,
-                [req.user.id]
-            );
-            res.json({ data: rows.map(toView) });
+            let rows;
+            let legacy = false;
+            try {
+                [rows] = await db.query(
+                    `SELECT ${VIEW_FIELDS}, scopes FROM user_api_tokens WHERE user_id = ? ORDER BY id DESC`,
+                    [req.user.id]
+                );
+            } catch (err) {
+                if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+                [rows] = await db.query(
+                    `SELECT ${VIEW_FIELDS} FROM user_api_tokens WHERE user_id = ? ORDER BY id DESC`,
+                    [req.user.id]
+                );
+                legacy = true;
+            }
+            res.json({ data: rows.map(row => toView(row, legacy)) });
         } catch (err) {
             console.error('[Tokens] 查询失败:', err.message);
             res.status(500).json({ error: '查询令牌失败' });
@@ -48,58 +66,59 @@ function createTokenRouter(db, authMiddleware) {
     });
 
     router.post('/tokens', jwtOnly, async (req, res) => {
-        const name = String((req.body || {}).name || '').trim();
-
-        if (!name) {
-            return res.status(400).json({ error: '令牌名称不能为空' });
-        }
-        if (name.length > 50) {
-            return res.status(400).json({ error: '令牌名称不能超过 50 个字符' });
-        }
+        const body = req.body || {};
+        const name = String(body.name || '').trim();
+        if (!name) return res.status(400).json({ error: '令牌名称不能为空' });
+        if (name.length > 50) return res.status(400).json({ error: '令牌名称不能超过 50 个字符' });
+        const scopes = validateScopes(body.scopes === undefined ? ['upload'] : body.scopes);
+        if (!scopes) return res.status(400).json({ error: '权限范围必须是 upload、read、write 中至少一项' });
 
         const token = generateToken();
-
         try {
             const [result] = await db.query(
-                `INSERT INTO user_api_tokens (user_id, name, token_hash, token_prefix, status)
-                 VALUES (?, ?, ?, ?, 1)`,
-                [req.user.id, name, hashToken(token), token.slice(0, TOKEN_PREFIX_LENGTH)]
+                `INSERT INTO user_api_tokens (user_id, name, token_hash, token_prefix, scopes, status)
+                 VALUES (?, ?, ?, ?, ?, 1)`,
+                [req.user.id, name, hashToken(token), token.slice(0, TOKEN_PREFIX_LENGTH), scopes.join(',')]
             );
-
             const [rows] = await db.query(
-                `SELECT id, name, token_prefix, status, last_used_at, created_at
-                 FROM user_api_tokens WHERE id = ? LIMIT 1`,
-                [result.insertId]
+                `SELECT ${VIEW_FIELDS}, scopes FROM user_api_tokens WHERE id = ? AND user_id = ? LIMIT 1`,
+                [result.insertId, req.user.id]
             );
-
             // 明文令牌只在此次响应中返回一次，数据库仅保存哈希
             res.json({ success: true, token, data: toView(rows[0]) });
         } catch (err) {
             console.error('[Tokens] 创建失败:', err.message);
+            // Never retry an INSERT without scopes: that could mint a full-scope
+            // token after the caller explicitly requested a limited one.
+            if (err.code === 'ER_BAD_FIELD_ERROR') return migrationRequired(res);
             res.status(500).json({ error: '创建令牌失败' });
         }
     });
 
     router.put('/tokens/:id', jwtOnly, async (req, res) => {
-        const status = Number((req.body || {}).status);
-
-        if (status !== 0 && status !== 1) {
-            return res.status(400).json({ error: '状态只能是 0 或 1' });
-        }
+        const body = req.body || {};
+        const hasStatus = Object.prototype.hasOwnProperty.call(body, 'status');
+        const hasScopes = Object.prototype.hasOwnProperty.call(body, 'scopes');
+        if (!hasStatus && !hasScopes) return res.status(400).json({ error: '请提供状态或权限范围' });
+        const status = Number(body.status);
+        if (hasStatus && ![0, 1, '0', '1'].includes(body.status)) return res.status(400).json({ error: '状态只能是 0 或 1' });
+        const scopes = hasScopes ? validateScopes(body.scopes) : null;
+        if (hasScopes && !scopes) return res.status(400).json({ error: '权限范围必须是 upload、read、write 中至少一项' });
 
         try {
+            const fields = [];
+            const params = [];
+            if (hasStatus) { fields.push('status = ?'); params.push(status); }
+            if (hasScopes) { fields.push('scopes = ?'); params.push(scopes.join(',')); }
             const [result] = await db.query(
-                'UPDATE user_api_tokens SET status = ? WHERE id = ? AND user_id = ?',
-                [status, req.params.id, req.user.id]
+                `UPDATE user_api_tokens SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`,
+                [...params, req.params.id, req.user.id]
             );
-
-            if (!result.affectedRows) {
-                return res.status(404).json({ error: '令牌不存在' });
-            }
-
+            if (!result.affectedRows) return res.status(404).json({ error: '令牌不存在' });
             res.json({ success: true });
         } catch (err) {
             console.error('[Tokens] 更新失败:', err.message);
+            if (hasScopes && err.code === 'ER_BAD_FIELD_ERROR') return migrationRequired(res);
             res.status(500).json({ error: '更新令牌失败' });
         }
     });
@@ -110,11 +129,7 @@ function createTokenRouter(db, authMiddleware) {
                 'DELETE FROM user_api_tokens WHERE id = ? AND user_id = ?',
                 [req.params.id, req.user.id]
             );
-
-            if (!result.affectedRows) {
-                return res.status(404).json({ error: '令牌不存在' });
-            }
-
+            if (!result.affectedRows) return res.status(404).json({ error: '令牌不存在' });
             res.json({ success: true });
         } catch (err) {
             console.error('[Tokens] 删除失败:', err.message);
