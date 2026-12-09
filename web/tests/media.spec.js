@@ -197,7 +197,10 @@ test('gallery requests thumbnails and plays Live on hover or long press with cle
     ], pages: '1' } })
     return true
   })
-  await page.route('**/img/**', route => route.fulfill({ body: pixel, contentType: 'image/png' }))
+  await page.route('**/img/**', route => {
+    if (new URL(route.request().url()).searchParams.get('variant') === 'live') return route.abort()
+    return route.fulfill({ body: pixel, contentType: 'image/png' })
+  })
   await page.goto('/')
   await page.getByRole('button', { name: '图库', exact: true }).click()
   const card = page.getByRole('button', { name: '查看 motion.jpg', exact: true })

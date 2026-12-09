@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import { imageUrl, request } from '../api'
 
 const props = defineProps({ query: { type: String, default: '' } })
@@ -209,7 +209,8 @@ function onKeydown(event) { if (event.key === 'Escape') closeModal() }
 
 watch(() => props.query, () => load(1))
 onMounted(() => { load(); document.addEventListener('keydown', onKeydown) })
-onUnmounted(() => { stopLive(); document.removeEventListener('keydown', onKeydown); restoreScroll() })
+onBeforeUnmount(stopLive)
+onUnmounted(() => { document.removeEventListener('keydown', onKeydown); restoreScroll() })
 </script>
 
 <template>
