@@ -169,9 +169,10 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
             const hash = crypto.createHash('md5').update(display.buffer).digest('hex');
             const key = `${hash}${displayType.ext}`;
             const uploadPath = objectPath(mount, isPrivate, userId, key);
-            const originalSize = clientProcessed
-                ? positiveInteger(meta.original_size) || parts.original?.buffer.length || parts.image.buffer.length
-                : parts.image.buffer.length;
+            // Browser fallback uploads can already be live-stripped even when
+            // client_processed is false. Preserve the validated source size.
+            const originalSize = positiveInteger(meta.original_size)
+                || parts.original?.buffer.length || parts.image.buffer.length;
             const originalName = (clientProcessed && typeof meta.original_name === 'string' && meta.original_name.trim()
                 ? meta.original_name : parts.image.file.originalname).slice(0, 255);
             let variants = [];
@@ -322,10 +323,12 @@ async function saveImageRecord(db, image, warnings) {
     const { key, mount, uploadPath, isPrivate, originalName, originalSize, isLive, processMode, display, userId } = image;
     const [existing] = await db.query('SELECT id, mount_key, upload_path FROM image_images WHERE image_key = ? LIMIT 1', [key]);
     if (existing.length) {
-        // Variants use the display mount's provider when served. Do not upsert
-        // variant paths on another provider for an already known display key.
+        // Variants use the display mount's provider when served. Keep legacy
+        // duplicate uploads successful, but never point variants at a different
+        // mount/provider than the existing display record.
         if (existing[0].mount_key !== mount.mount_key || (existing[0].upload_path && existing[0].upload_path !== uploadPath)) {
-            throw requestError('相同图片已存在于其他挂载点或目录，请选择原上传位置', 409);
+            warnings.push('duplicate_variant_location_mismatch');
+            return false;
         }
         try {
             await db.query(

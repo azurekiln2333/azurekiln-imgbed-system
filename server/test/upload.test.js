@@ -212,6 +212,21 @@ test('API-token motion keep stores the video and archive.mode always archives st
     assert.equal(h.copies.length, 3);
 });
 
+test('browser encoder fallback preserves original size and supplied live video under keep policy', async t => {
+    const h = await harness(t, { policy: { live: { mode: 'keep' } } });
+    const still = splitMotionPhoto(motionPhoto()).still;
+    const { status, body } = await h.upload({ image: still, live_video: video }, {
+        meta: { client_processed: false, original_size: 10485760, is_live: true, warnings: ['encode_failed_passthrough'] },
+    });
+    assert.equal(status, 200);
+    assert.equal(body.original_size, 10485760);
+    assert.ok(body.variants.live);
+    assert.deepEqual(body.warnings, ['encode_failed_passthrough']);
+    await h.flush();
+    assert.deepEqual(h.primary[0].buffer, still);
+    assert.deepEqual(h.primary[1].buffer, video);
+});
+
 test('server_transcode uses policy for legacy clients while client_processed bypasses it', async t => {
     let calls = 0;
     const h = await harness(t, {
@@ -377,7 +392,10 @@ test('authentication runs before disk upload and existing keys never cross mount
     await denied.clean();
     const existing = [{ id: 1, mount_key: 'other', upload_path: '/other/public/file.jpg' }];
     const conflict = await harness(t, { db: mockDb({ existing }) });
-    assert.equal((await conflict.upload({ image: jpeg, thumb: webp }, { meta: { client_processed: true } })).status, 409);
+    const { status, body } = await conflict.upload({ image: jpeg, thumb: webp }, { meta: { client_processed: true } });
+    assert.equal(status, 200);
+    assert.ok(body.warnings.includes('duplicate_variant_location_mismatch'));
+    assert.deepEqual(body.variants, { thumb: null, archive: null, live: null });
     assert.equal(conflict.db.statements.some(item => /INSERT INTO image_variants/.test(item.sql)), false);
     await conflict.clean();
 });
