@@ -28,15 +28,16 @@ All three views retain exactly one `h2`, use the existing palette/tokens and rad
 5. `25bba97` — `test(web): cover compression policy and Live photo workflows`
 6. `24f55b4` — `fix(web): harden media upload feedback and accessible controls`
 7. `1e09cf2` — `fix(web): stop Live playback before view teardown`
+8. `221d971` — `fix(web): normalize locked compression policy message`
 
 Each coherent chunk explicitly staged its owned paths, committed with Conventional Commits and pushed to `origin/feat/media-compression-live`. Path-scoped commits avoided including concurrent agents’ staged changes. No rebase, amend, force push or branch switch was used.
 
 ## CI verification
 
-Latest verified code-bearing run (includes all seven commits above and the other workers’ completed pipeline/server changes):
+Latest verified code-bearing run (includes all eight implementation/test commits above and the other workers’ completed pipeline/server changes; subsequent report-only updates do not change runtime code):
 
-- Run: [Build and release #48261644273](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48261644273)
-- Commit: `1e09cf2e29e85272908126cabb7177675fc8feb2`
+- Run: [Build and release #48262639903](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48262639903)
+- Commit: `221d971b3229a553153516fdebda89ed1a12c874`
 - Overall: **success**.
 - `test`: **success**, **118 passed, 0 failed**.
 - `web`: **success**; production build and **32 media unit tests** passed, 0 failed.
