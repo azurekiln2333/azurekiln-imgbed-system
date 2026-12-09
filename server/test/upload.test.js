@@ -31,7 +31,11 @@ function mockDb({ oldColumns = false, missingVariants = false, backups = [backup
         statements,
         query: async (sql, params = []) => {
             statements.push({ sql, params });
-            if (/FROM image_mounts/.test(sql)) return [/m\.is_backup = 1/.test(sql) ? backups : mount ? [mount] : []];
+            if (/FROM image_mounts/.test(sql)) {
+                if (/m\.is_backup = 1/.test(sql)) return [backups];
+                if (/m\.mount_key = \?/.test(sql) && (!mount || params[0] !== mount.mount_key)) return [[]];
+                return [mount ? [mount] : []];
+            }
             if (/SELECT .* FROM image_images/.test(sql)) return [existing];
             if (/INSERT INTO image_images/.test(sql)) {
                 if (failInsert) throw new Error('database unavailable');
