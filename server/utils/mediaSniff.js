@@ -19,13 +19,13 @@ function sniff(input) {
     if (buffer.length >= 4 && buffer.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))) {
         return media('image', 'png', 'image/png');
     }
-    if (buffer.length >= 4 && buffer.toString('ascii', 0, 4) === 'GIF8') {
+    if (buffer.length >= 4 && buffer.toString('latin1', 0, 4) === 'GIF8') {
         return media('image', 'gif', 'image/gif');
     }
-    if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
+    if (buffer.length >= 12 && buffer.toString('latin1', 0, 4) === 'RIFF' && buffer.toString('latin1', 8, 12) === 'WEBP') {
         return media('image', 'webp', 'image/webp');
     }
-    if (buffer.length >= 2 && buffer.toString('ascii', 0, 2) === 'BM') {
+    if (buffer.length >= 2 && buffer.toString('latin1', 0, 2) === 'BM') {
         return media('image', 'bmp', 'image/bmp');
     }
     if ((buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0x0a)
@@ -33,14 +33,14 @@ function sniff(input) {
         return media('image', 'jxl', 'image/jxl');
     }
 
-    if (buffer.length >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp') {
-        const brands = new Set([buffer.toString('ascii', 8, 12)]);
+    if (buffer.length >= 12 && buffer.toString('latin1', 4, 8) === 'ftyp') {
+        const brands = new Set([buffer.toString('latin1', 8, 12)]);
         const boxSize = buffer.readUInt32BE(0);
         const end = boxSize === 0 ? buffer.length : Math.min(boxSize, buffer.length);
         // Bytes 12–15 contain the minor version, not a compatible brand. Never
         // scan subsequent boxes or the video payload for image brand strings.
         for (let offset = 16; offset + 4 <= end; offset += 4) {
-            brands.add(buffer.toString('ascii', offset, offset + 4));
+            brands.add(buffer.toString('latin1', offset, offset + 4));
         }
         if (brands.has('avif') || brands.has('avis')) return media('image', 'avif', 'image/avif');
         if ([...brands].some(brand => HEIC_BRANDS.has(brand))) return media('image', 'heic', 'image/heic');

@@ -66,6 +66,17 @@ test('sniff supports Uint8Array views without reading surrounding bytes', () => 
     assert.equal(sniff(bytes).kind, null);
 });
 
+test('sniff compares magic bytes exactly without masking their high bits', () => {
+    for (const [bytes, offset] of [
+        [Buffer.from('GIF89a'), 0], [Buffer.from('BM'), 0],
+        [Buffer.from('RIFF0000WEBP'), 0], [Buffer.from('RIFF0000WEBP'), 8],
+        [bmff('avif'), 4], [bmff('avif'), 8], [bmff('xxxx', ['avif']), 16],
+    ]) {
+        bytes[offset] |= 0x80;
+        assert.equal(sniff(bytes).kind, null);
+    }
+});
+
 test('sniff rejects unknown, truncated and misleading data without throwing', () => {
     for (const bytes of [
         Buffer.alloc(0), Buffer.from([0xff]), Buffer.from([0xff, 0xd8]),
