@@ -21,7 +21,8 @@ function xmpSegments(buffer) {
         if (length < 2 || offset + length > buffer.length) break;
         const start = offset + 2;
         const end = offset + length;
-        if (marker === 0xe1 && buffer.subarray(start, start + XMP_HEADER.length).equals(XMP_HEADER)) {
+        if (marker === 0xe1 && start + XMP_HEADER.length <= end
+            && buffer.subarray(start, start + XMP_HEADER.length).equals(XMP_HEADER)) {
             const textStart = start + XMP_HEADER.length;
             segments.push({ start: textStart, end, text: buffer.toString('latin1', textStart, end) });
         }
@@ -93,7 +94,7 @@ function validVideo(buffer, candidate) {
         videoOffset: offset,
         videoLength: end - offset,
         stillLength,
-        videoMime: buffer.toString('ascii', offset + 8, offset + 12) === 'qt  ' ? 'video/quicktime' : 'video/mp4',
+        videoMime: buffer.toString('latin1', offset + 8, offset + 12) === 'qt  ' ? 'video/quicktime' : 'video/mp4',
     };
 }
 
@@ -116,7 +117,7 @@ function detectMotionPhoto(bytes) {
         }
     }
 
-    if (buffer.length < 4 || buffer.toString('ascii', buffer.length - 4) !== 'SEFT') return null;
+    if (buffer.length < 4 || buffer.toString('latin1', buffer.length - 4) !== 'SEFT') return null;
     const marker = buffer.lastIndexOf(Buffer.from('MotionPhoto_Data'));
     if (marker < 3) return null;
     const videoOffset = marker + 'MotionPhoto_Data'.length;

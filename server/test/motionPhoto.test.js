@@ -95,12 +95,42 @@ test('plain JPEG, invalid motion offset and non-JPEG inputs are left untouched',
         jpeg(), jpeg('GCamera:MotionPhoto="1" GCamera:MicroVideoOffset="900000"'),
         legacy({ movie: Buffer.alloc(video.length) }),
         Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(0),
-        Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff]),
+        Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff]), Buffer.from([0xff, 0xd8, 0xff]),
     ]) {
         assert.equal(detectMotionPhoto(source), null);
         assert.equal(splitMotionPhoto(source), null);
     }
     assert.equal(detectMotionPhoto(null), null);
+});
+
+test('server motion detection matches the browser algorithm for the same source vectors', async () => {
+    const browser = await import('../../web/src/lib/media/motionPhoto.js');
+    const modern = Buffer.concat([jpeg(`Camera:MotionPhoto="1"<Container:Directory>
+      <Container:Item Item:Semantic="Primary" Item:Length="0"/>
+      <Container:Item Item:Semantic="MotionPhoto" Item:Length="${video.length}"/>
+    </Container:Directory>`), video]);
+    const sef = Buffer.concat([jpeg(), Buffer.from('MotionPhoto_Data'), video, Buffer.alloc(4), Buffer.from('SEFT')]);
+    for (const source of [legacy(), modern, sef, jpeg(), Buffer.from([0xff, 0xd8, 0xff])]) {
+        const input = new Uint8Array(source);
+        assert.deepEqual(detectMotionPhoto(source), browser.detectMotionPhoto(input));
+        const server = splitMotionPhoto(source);
+        const client = browser.splitMotionPhoto(input);
+        assert.deepEqual(server && server.still, client && Buffer.from(client.still));
+        assert.deepEqual(server && server.video, client && Buffer.from(client.video));
+    }
+});
+
+test('binary markers never mask high bits and XMP headers stay within APP1 boundaries', () => {
+    const source = Buffer.concat([jpeg(), Buffer.from('MotionPhoto_Data'), video, Buffer.alloc(4), Buffer.from('SEFT')]);
+    for (let i = source.length - 4; i < source.length; i += 1) source[i] |= 0x80;
+    assert.equal(detectMotionPhoto(source), null);
+    const movie = Buffer.from(video);
+    movie.write('qt  ', 8);
+    movie[8] |= 0x80;
+    assert.equal(detectMotionPhoto(legacy({ movie })).videoMime, 'video/mp4');
+    const truncatedApp1 = legacy();
+    truncatedApp1.writeUInt16BE(4, 4);
+    assert.equal(detectMotionPhoto(truncatedApp1), null);
 });
 
 test('recognition only reads valid APP1 XMP segments before SOS', () => {
