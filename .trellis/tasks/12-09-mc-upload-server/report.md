@@ -40,11 +40,11 @@ Only explicit owned paths were staged/committed. A concurrent push rejection was
 
 ## Latest verified GitHub Actions run
 
-**https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48259830196 — SUCCESS**
+**https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48260722812 — SUCCESS**
 
-- Head: `48dd611dc357a4774f0293a4d4746256b5ea22ae`; contains all mc-upload implementation commits, including final `8b845ce`.
+- Head: `8d1a72a098adb4ac55e659fdf3022da535f9c578`; contains all mc-upload implementation and report commits, including final implementation `8b845ce`.
 - `test`: success, **118 passed / 118**, no failures or skips. Includes real sharp AVIF/WebP execution.
-- `web`: success, console build plus **32 passed / 32** media unit tests, no failures or skips.
+- `web`: success, console build plus **32 passed / 32** media unit tests, no failures or skips; the additional **Verify WASM codecs in Chromium** CI step also passed.
 - `image`: skipped, as expected on a branch push; existing workflow builds containers only for `v*` tags.
 - Observed using `gh run list --branch feat/media-compression-live --limit 5`, `gh run watch <id> --exit-status` and run logs. An earlier upload run (`48257080636`) failed one test because the fake DB returned the main mount for an invalid key; `fae9aca` fixed only that mock. Subsequent runs are green.
 
