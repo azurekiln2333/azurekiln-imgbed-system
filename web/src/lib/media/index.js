@@ -1,39 +1,10 @@
-import { fileFormat, isAcceptedFile } from './formats.js'
-import { mergeCompressionPolicy, resolveUploadOptions } from './policy.js'
-
 export { ACCEPT_ATTR, isAcceptedFile } from './formats.js'
 export { DEFAULT_COMPRESSION_POLICY, resolveUploadOptions } from './policy.js'
 
-/** Public upload result contract; the pixel-processing implementation follows separately. */
+/** Detect, decode and encode one file; codecs are only loaded when needed. */
 export async function prepareUpload(file, policy, options, onProgress) {
-  if (!isAcceptedFile(file)) throw new Error('不支持的图片格式')
-  const value = mergeCompressionPolicy(policy)
-  const resolved = resolveUploadOptions(value, options)
-  onProgress?.({ stage: 'detect', ratio: 0 })
-  const original = value.enabled && resolved.archive ? file : null
-  const prepared = {
-    display: file,
-    displayName: file.name || `image.${fileFormat(file) === 'jpeg' ? 'jpg' : fileFormat(file)}`,
-    thumb: null,
-    original,
-    liveVideo: null,
-    meta: {
-      client_processed: false,
-      original_name: file.name || 'image',
-      original_size: file.size,
-      original_mime: file.type || '',
-      display_format: fileFormat(file),
-      width: null,
-      height: null,
-      is_live: false,
-      live_source: null,
-      archive_requested: Boolean(original),
-      warnings: []
-    },
-    stats: { originalSize: file.size, outputSize: file.size + (original?.size || 0) }
-  }
-  onProgress?.({ stage: 'done', ratio: 1 })
-  return prepared
+  const pipeline = await import('./prepare.js')
+  return pipeline.prepareUpload(file, policy, options, onProgress)
 }
 
 export function buildUploadForm(prepared, { mountKey, isPrivate = true } = {}) {
