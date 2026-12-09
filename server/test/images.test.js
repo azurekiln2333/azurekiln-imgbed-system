@@ -7,6 +7,7 @@ const alist = require('../utils/alist');
 const { createImageRouter } = require('../routes/images');
 
 const CONFIG = {
+    publicBaseUrl: 'https://public.example',
     defaultAlist: { url: 'https://default.example', mountPath: '/default', username: '', password: '' },
 };
 const KEY = 'photo.avif';
@@ -73,7 +74,8 @@ async function startApp(t, db) {
     });
     const auth = (req, res, next) => {
         if (req.headers.authorization !== 'Bearer test') return res.status(401).json({ error: '未提供 Token' });
-        req.user = { id: 'uid_1' };
+        req.user = { id: 'uid_1', role: 'admin' };
+        req.authType = 'jwt';
         next();
     };
     const app = express();
@@ -280,7 +282,18 @@ test('image lists include compression fields and use one batched variant query p
     const response = await fetch(`${base}/images?page=2&limit=2&q=photo`, { headers: AUTH });
     assert.equal(response.status, 200);
     const body = await response.json();
-    assert.deepEqual(body.data, [{ ...rows[0], variants: ['thumb', 'live'] }, { ...rows[1], variants: [] }]);
+    assert.deepEqual(body.data.map(({ links, ...row }) => row), [{ ...rows[0], variants: ['thumb', 'live'] }, { ...rows[1], variants: [] }]);
+    assert.deepEqual(body.data[0].links, {
+        url: 'https://public.example/img/photo.avif',
+        thumb: 'https://public.example/img/photo.avif?variant=thumb',
+        archive: null,
+        live: 'https://public.example/img/photo.avif?variant=live',
+        markdown: '![photo.avif](https://public.example/img/photo.avif)',
+        html: '<img src="https://public.example/img/photo.avif" alt="photo.avif">',
+        bbcode: '[img]https://public.example/img/photo.avif[/img]',
+    });
+    assert.equal(body.data[1].links.thumb, 'https://public.example/img/old.jpg?variant=thumb');
+    assert.equal(body.data[1].links.archive, null);
     assert.equal(body.total, 8);
     assert.equal(body.page, 2);
     assert.equal(body.pages, 4);
@@ -300,10 +313,13 @@ for (const code of ['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR']) {
         const { base } = await startApp(t, db);
         const response = await fetch(`${base}/images`, { headers: AUTH });
         assert.equal(response.status, 200);
-        assert.deepEqual((await response.json()).data, [{
+        const body = await response.json();
+        assert.deepEqual(body.data.map(({ links, ...row }) => row), [{
             id: 1, image_key: 'old.jpg', file_size: 500, variants: [],
             is_live: 0, original_size: null, process_mode: null, width: null, height: null,
         }]);
+        assert.equal(body.data[0].links.url, 'https://public.example/img/old.jpg');
+        assert.equal(body.data[0].links.thumb, 'https://public.example/img/old.jpg?variant=thumb');
         assert.equal(db.statements.filter(item => /LIMIT \? OFFSET \?/.test(item.sql)).length, 2);
     });
 }
