@@ -116,7 +116,7 @@ function detectMotionPhoto(bytes) {
         }
     }
 
-    if (buffer.toString('ascii', buffer.length - 4) !== 'SEFT') return null;
+    if (buffer.length < 4 || buffer.toString('ascii', buffer.length - 4) !== 'SEFT') return null;
     const marker = buffer.lastIndexOf(Buffer.from('MotionPhoto_Data'));
     if (marker < 3) return null;
     const videoOffset = marker + 'MotionPhoto_Data'.length;
