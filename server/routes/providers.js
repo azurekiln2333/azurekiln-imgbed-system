@@ -1,5 +1,6 @@
 const { Router } = require('express');
 const crypto = require('crypto');
+const { requireScope, denyToken, isAdminSession } = require('../middleware/scope');
 
 function generateKey(prefix) {
     const random = crypto.randomBytes(4).toString('hex');
@@ -11,14 +12,14 @@ function createProviderRouter(db, authMiddleware) {
 
     // ==================== 存储节点 API ====================
 
-    router.get('/providers', authMiddleware, async (req, res) => {
+    router.get('/providers', authMiddleware, denyToken, async (req, res) => {
         const [rows] = await db.query(
             'SELECT id, provider_key, provider_name, api_host, alist_username, status, created_at FROM image_providers ORDER BY id ASC'
         );
         res.json({ data: rows.map(({ api_token, alist_password, ...provider }) => provider) });
     });
 
-    router.post('/providers', authMiddleware, async (req, res) => {
+    router.post('/providers', authMiddleware, denyToken, async (req, res) => {
         const { provider_name, api_host, api_token, alist_username, alist_password } = req.body || {};
 
         if (!provider_name || !api_host) {
@@ -44,7 +45,7 @@ function createProviderRouter(db, authMiddleware) {
         }
     });
 
-    router.put('/providers/:id', authMiddleware, async (req, res) => {
+    router.put('/providers/:id', authMiddleware, denyToken, async (req, res) => {
         const { provider_name, api_host, api_token, alist_username, alist_password, status } = req.body || {};
         const isAdmin = req.user.role === 'admin';
 
@@ -65,7 +66,7 @@ function createProviderRouter(db, authMiddleware) {
         }
     });
 
-    router.delete('/providers/:id', authMiddleware, async (req, res) => {
+    router.delete('/providers/:id', authMiddleware, denyToken, async (req, res) => {
         const isAdmin = req.user.role === 'admin';
 
         if (!isAdmin) {
@@ -82,9 +83,9 @@ function createProviderRouter(db, authMiddleware) {
 
     // ==================== 挂载点 API ====================
 
-    router.get('/mounts', authMiddleware, async (req, res) => {
+    router.get('/mounts', authMiddleware, requireScope('upload', 'read'), async (req, res) => {
         const userId = req.user.id;
-        const isAdmin = req.user.role === 'admin';
+        const isAdmin = isAdminSession(req);
 
         let query, params;
         if (isAdmin) {
@@ -106,7 +107,7 @@ function createProviderRouter(db, authMiddleware) {
         res.json({ data: rows.map(({ api_token, alist_password, ...mount }) => mount) });
     });
 
-    router.post('/mounts', authMiddleware, async (req, res) => {
+    router.post('/mounts', authMiddleware, denyToken, async (req, res) => {
         const { provider_id, mount_name, mount_path, is_backup, backup_for, is_public } = req.body || {};
 
         if (!provider_id || !mount_name) {
@@ -134,7 +135,7 @@ function createProviderRouter(db, authMiddleware) {
         }
     });
 
-    router.put('/mounts/:id', authMiddleware, async (req, res) => {
+    router.put('/mounts/:id', authMiddleware, denyToken, async (req, res) => {
         const { provider_id, mount_name, mount_path, is_backup, backup_for, is_public, status } = req.body || {};
         const userId = req.user.id;
         const isAdmin = req.user.role === 'admin';
@@ -162,7 +163,7 @@ function createProviderRouter(db, authMiddleware) {
         }
     });
 
-    router.delete('/mounts/:id', authMiddleware, async (req, res) => {
+    router.delete('/mounts/:id', authMiddleware, denyToken, async (req, res) => {
         const userId = req.user.id;
         const isAdmin = req.user.role === 'admin';
 

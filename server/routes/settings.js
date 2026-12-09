@@ -1,10 +1,11 @@
 const { Router } = require('express');
 const { getCompressionPolicy, validateCompressionPolicy, saveCompressionPolicy } = require('../utils/settings');
+const { requireScope, denyToken, isAdminSession } = require('../middleware/scope');
 
 function createSettingsRouter(db, authMiddleware) {
     const router = Router();
 
-    router.get('/settings/compression', authMiddleware, async (_req, res) => {
+    router.get('/settings/compression', authMiddleware, requireScope('upload', 'read'), async (_req, res) => {
         try {
             res.json({ data: await getCompressionPolicy(db) });
         } catch (err) {
@@ -13,8 +14,8 @@ function createSettingsRouter(db, authMiddleware) {
         }
     });
 
-    router.put('/settings/compression', authMiddleware, async (req, res) => {
-        if (req.authType !== 'jwt' || req.user?.role !== 'admin') {
+    router.put('/settings/compression', authMiddleware, denyToken, async (req, res) => {
+        if (!isAdminSession(req)) {
             return res.status(403).json({ error: '仅管理员可通过登录会话修改压缩策略' });
         }
 

@@ -14,13 +14,14 @@ const {
 const CONFIG = { jwtSecret: 'compression_test_secret' };
 const API_TOKEN = 'img_settings_test';
 
-function createDb({ policy, missing = false, error = null } = {}) {
+function createDb({ policy, missing = false, error = null, scopes = 'upload,read,write', legacyScopes = false } = {}) {
     const db = { policy, missing, statements: [] };
     db.query = async (sql, params = []) => {
         db.statements.push({ sql, params });
         if (/FROM user_api_tokens/.test(sql)) {
+            if (legacyScopes && /t\.scopes/.test(sql)) throw Object.assign(new Error('unknown scopes column'), { code: 'ER_BAD_FIELD_ERROR' });
             return [params[0] === hashToken(API_TOKEN)
-                ? [{ id: 7, user_id: 'uid_admin', username: 'admin', role: 'admin', status: 1 }]
+                ? [{ id: 7, user_id: 'uid_admin', username: 'admin', role: 'admin', status: 1, scopes }]
                 : []];
         }
         if (/UPDATE user_api_tokens/.test(sql)) return [{ affectedRows: 1 }];
@@ -212,6 +213,33 @@ test('saving without a migration reports unavailable instead of pretending to pe
     const response = await fetch(url, { method: 'PUT', headers: headers(), body: '{}' });
     assert.equal(response.status, 503);
     assert.match((await response.json()).error, /迁移/);
+});
+
+test('compression GET accepts upload or read scopes and legacy tokens but refuses write-only tokens', async t => {
+    for (const [scopes, expected] of [['upload', 200], ['read', 200], ['write', 403], ['', 403]]) {
+        const db = createDb({ scopes });
+        const url = await startApp(t, db);
+        const response = await fetch(url, { headers: headers('admin', API_TOKEN) });
+        assert.equal(response.status, expected, scopes);
+        const body = await response.json();
+        if (expected === 403) {
+            assert.equal(body.code, 'insufficient_scope');
+            assert.equal(db.statements.some(item => /image_settings/.test(item.sql)), false);
+        }
+    }
+    const db = createDb({ legacyScopes: true });
+    const url = await startApp(t, db);
+    assert.equal((await fetch(url, { headers: headers('admin', API_TOKEN) })).status, 200);
+    assert.equal(db.statements.filter(item => /FROM user_api_tokens/.test(item.sql)).length, 2);
+});
+
+test('compression PUT returns the token-only denial code for an admin API token', async t => {
+    const db = createDb();
+    const url = await startApp(t, db);
+    const response = await fetch(url, { method: 'PUT', headers: headers('admin', API_TOKEN), body: '{}' });
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: '该接口仅限登录会话调用', code: 'token_not_allowed' });
+    assert.equal(db.statements.some(item => /image_settings/.test(item.sql)), false);
 });
 
 test('settings routes report real database failures', async t => {
