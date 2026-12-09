@@ -8,6 +8,9 @@ services:
     environment:
       # Keep container settings independent of an existing plain Node .env.
       PORT: "4000"
+      # Optional public origin, e.g. https://img.example.com. Set this when an
+      # outer proxy terminates HTTPS; empty falls back to trusted proxy headers.
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
     # Bridge network plus host-gateway: the container reaches host MySQL and
     # AList through host.docker.internal without host networking.
     extra_hosts:

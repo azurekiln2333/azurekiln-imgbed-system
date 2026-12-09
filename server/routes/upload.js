@@ -7,6 +7,8 @@ const { getCompressionPolicy } = require('../utils/settings');
 const { sniff } = require('../utils/mediaSniff');
 const { splitMotionPhoto } = require('../utils/motionPhoto');
 const transcode = require('../utils/transcode');
+const { requireScope } = require('../middleware/scope');
+const { resolveBaseUrl, buildImageLinks } = require('../utils/publicUrl');
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
 const MAX_THUMB_SIZE = 2 * 1024 * 1024;
@@ -104,7 +106,7 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
         limits: { fileSize: MAX_FILE_SIZE, files: 4, fields: 8, parts: 12, fieldSize: 64 * 1024 },
     }).fields(PART_NAMES.map(name => ({ name, maxCount: 1 })));
 
-    router.post('/upload', authMiddleware, (req, res, next) => {
+    router.post('/upload', authMiddleware, requireScope('upload'), (req, res, next) => {
         // Multer enforces the 50MB global cap. Validate each part's actual bytes
         // below rather than trusting browser-provided names or MIME headers.
         multipart(req, res, err => {
@@ -210,9 +212,10 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
             const urls = { thumb: null, archive: null, live: null };
             for (const variant of variants) urls[variant.variant] = `/img/${key}?variant=${variant.variant}`;
 
+            const links = buildImageLinks(resolveBaseUrl(req, CONFIG), key, variants.map(item => item.variant), originalName);
             res.json({
                 success: true, image_key: key, url: `/img/${key}`,
-                direct_url: encodeURI(`${mount.api_host || CONFIG.defaultAlist.url}/d${uploadPath}`),
+                direct_url: links.url, links,
                 upload_path: uploadPath, backup_count: backupMounts.length, variants: urls,
                 original_size: originalSize,
                 stored_size: objects.reduce((sum, object) => sum + object.buffer.length, 0),

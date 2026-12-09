@@ -15,6 +15,7 @@ const { createSettingsRouter } = require('./routes/settings');
 
 const CONFIG = {
     port: process.env.PORT || 4000,
+    publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, ''),
     jwtSecret: process.env.JWT_SECRET || 'change_this_secret',
     jwtExpires: process.env.JWT_EXPIRES || '7d',
 
@@ -39,6 +40,8 @@ const CONFIG = {
 };
 
 const app = express();
+// Only the same-host nginx may supply forwarded protocol/host information.
+app.set('trust proxy', 'loopback');
 let db;
 
 (async () => {

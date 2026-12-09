@@ -91,7 +91,10 @@ async function harness(t, options = {}) {
     const app = express();
     app.use('/api', createUploadRouter(db, config, (req, res, next) => {
         if (options.unauthenticated) return res.status(401).json({ error: '未提供 Token' });
-        req.user = { id: 'u1' }; req.authType = options.authType || 'jwt'; next();
+        req.user = { id: 'u1' };
+        req.authType = options.authType || 'jwt';
+        req.scopes = new Set(options.scopes || ['upload', 'read', 'write']);
+        next();
     }, {
         alist: storage, transcode: encoder,
         getCompressionPolicy: async () => mergedPolicy(options.policy),
@@ -142,7 +145,14 @@ test('client multipart stores named variants before response and backs up every 
     const hash = md5(avif);
     assert.equal(result.body.image_key, key);
     assert.equal(result.body.upload_path, `/main/users/u1/${key}`);
-    assert.equal(result.body.direct_url, `https://alist.test/d/main/users/u1/${key}`);
+    assert.equal(result.body.direct_url, result.body.links.url);
+    assert.equal(result.body.direct_url.includes('alist.test'), false);
+    assert.match(result.body.links.url, new RegExp(`/img/${encodeURIComponent(key)}$`));
+    assert.equal(result.body.links.thumb, `${result.body.links.url}?variant=thumb`);
+    assert.equal(result.body.links.archive, `${result.body.links.url}?variant=archive`);
+    assert.equal(result.body.links.live, `${result.body.links.url}?variant=live`);
+    assert.match(result.body.links.markdown, new RegExp(`!\\[IMG_1\\.jpg\\]`));
+    assert.match(result.body.links.html, /<img src="http:\/\/127\.0\.0\.1:/);
     assert.equal(result.body.process_mode, 'client');
     assert.equal(result.body.original_size, 10485760);
     assert.equal(result.body.stored_size, avif.length + webp.length + 3 + video.length);
@@ -166,6 +176,15 @@ test('client multipart stores named variants before response and backs up every 
     for (const item of h.copies) assert.equal(item.defaults, config.defaultAlist);
     assert.equal(h.db.statements.filter(item => /INSERT INTO image_backups/.test(item.sql)).length, 1);
     assert.ok(h.db.statements.some(item => /SET status = 2/.test(item.sql)));
+});
+
+test('token without upload scope is rejected before multer writes temporary files', async t => {
+    const h = await harness(t, { authType: 'token', scopes: ['read', 'write'] });
+    const { status, body } = await h.upload({ image: jpeg });
+    assert.equal(status, 403);
+    assert.equal(body.code, 'insufficient_scope');
+    assert.match(body.error, /upload/);
+    await h.clean();
 });
 
 test('legacy single-image upload keeps bytes and uses sniffed extension, not filename', async t => {
