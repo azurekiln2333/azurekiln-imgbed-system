@@ -331,7 +331,7 @@ onUnmounted(() => {
                 <span><span class="block font-medium">保存 JXL 高质量存档</span><span class="block text-xs text-on-surface-variant mt-0.5">{{ policy.archive.mode === 'always' ? '管理员要求始终存档' : '可选，额外占用存储空间' }}；转换不可用时保存原图。</span></span>
               </label>
             </div>
-            <p v-else-if="policy.enabled" class="text-xs text-on-surface-variant">管理员已固定为 {{ uploadOptions.displayFormat.toUpperCase() }}{{ uploadOptions.archive ? '，保存高质量存档。' : '，不保存存档。' }}。</p>
+            <p v-else-if="policy.enabled" class="text-xs text-on-surface-variant">管理员已固定为 {{ uploadOptions.displayFormat.toUpperCase() }}{{ uploadOptions.archive ? '，保存高质量存档' : '，不保存存档' }}。</p>
             <p v-else class="text-xs text-on-surface-variant">浏览器压缩已关闭，原文件将按服务端 API 策略处理。</p>
             <p class="text-xs text-on-surface-variant">动态照片自动检测：{{ policy.live.mode === 'keep' ? '保留静态照片与动态视频' : '仅保留静态照片，移除视频' }}。</p>
           </template>
