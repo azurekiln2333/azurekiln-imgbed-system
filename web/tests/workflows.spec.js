@@ -38,6 +38,7 @@ test('upload, gallery details, settings, and mobile layout', async ({ page }, te
   await page.route('**/api/**', route => {
     const { pathname } = new URL(route.request().url())
     if (pathname === '/api/mounts') return route.fulfill({ json: { data: [{ id: 1, mount_key: 'main', mount_name: '主存储', provider_name: 'AList', provider_id: 1, mount_path: '/images', is_public: 1, is_backup: 0, status: 1 }] } })
+    if (pathname === '/api/settings/compression') return route.fulfill({ json: { data: { enabled: false } } })
     if (pathname === '/api/upload') return route.fulfill({ json: { image_key: 'demo.png' } })
     if (pathname === '/api/images') return route.fulfill({ json: { data: [{ id: 3, image_key: 'demo.png', original_name: 'demo.png', file_size: 1024, mime_type: 'image/png', mount_key: 'main', uploader: 'tester', description: '' }], pages: 1 } })
     if (pathname === '/api/stats') return route.fulfill({ json: { total_images: 1, total_size: 1024 } })
