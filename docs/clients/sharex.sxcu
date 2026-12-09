@@ -1,0 +1,17 @@
+{
+  "Version": "14.1.0",
+  "Name": "Azurekiln ImgBed",
+  "DestinationType": "ImageUploader, TextUploader",
+  "RequestMethod": "POST",
+  "RequestURL": "https://your-domain.example/api/upload",
+  "Headers": "Authorization: Bearer REPLACE_WITH_API_TOKEN",
+  "Body": "MultipartFormData",
+  "FileFormName": "image",
+  "Arguments": {
+    "is_private": "0"
+  },
+  "URL": "{json:links.url}",
+  "ThumbnailURL": "{json:links.thumb}",
+  "DeletionURL": "",
+  "ErrorMessage": "{json:error}"
+}

@@ -30,6 +30,10 @@ CI 在推送 `v*` tag 时构建 all-in-one 镜像（容器内 nginx 服务前端
 
 公开注册调用 `POST /api/auth/register`；登录调用 `POST /api/auth/login`。上传、图库、描述更新、备份和存储设置使用现有 `/api` 路由。图片直链统一为 `/img/<image_key>`。
 
+## API
+
+第三方网站、脚本、PicGo 和 ShareX 可使用 API 令牌调用上传、图库读取、图片修改与备份接口。令牌作用域、客户端自行压缩字段、动态照片与缩略图/存档/live 变体说明见 [中文 API 文档](docs/api.md)；完整机器可读接口见 [OpenAPI 3.1](docs/openapi.yaml)。可直接导入的 [ShareX 配置](docs/clients/sharex.sxcu) 和 [PicGo 配置说明](docs/clients/picgo.md) 也已提供。生产部署建议设置 `PUBLIC_BASE_URL`，让上传响应中的 `links.url` 等绝对链接稳定指向公开站点。
+
 ## 仓库约定
 
 根目录是唯一用于此系统的 Git 仓库。`web/` 和 `server/` 的旧 Git 元数据保存在当前机器的 `.git-archives/`，该目录不会推送；旧历史也可从各自原远端获取。提交消息使用 Conventional Commits，例如 `feat(web): migrate dashboard to Vue`、`fix(server): preserve provider credentials on edit`。

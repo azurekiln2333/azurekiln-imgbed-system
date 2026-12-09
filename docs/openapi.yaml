@@ -1,0 +1,572 @@
+openapi: 3.1.0
+info:
+  title: Azurekiln ImgBed Open API
+  version: 3.0.0
+  description: |
+    面向 PicGo、ShareX、桌面客户端、脚本和其他第三方客户端的图片 API。
+    API token 通过 Authorization: Bearer <token> 传递；公开图片读取接口不需要令牌。
+servers:
+  - url: https://img.example.com/api
+    description: 将 img.example.com 替换为部署域名
+security: []
+tags:
+  - name: Auth
+  - name: Upload
+  - name: Images
+  - name: Public media
+  - name: Settings
+  - name: Mounts
+paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: 登录并获取 JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: 注册并获取 JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '200':
+          description: 注册成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /upload:
+    post:
+      tags: [Upload]
+      summary: 上传图片及可选变体
+      description: |
+        需要 upload 作用域。image 必填；thumb/original/live_video/meta 是可选的客户端压缩字段。
+        每个图片或视频字段最大 50 MiB，thumb 最大 2 MiB；反向代理总请求通常限制为 160 MiB。
+        服务端总会重新识别实际字节并计算 image_key，不信任客户端文件名、MIME 或 hash。
+      security:
+        - bearerAuth: [upload]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UploadForm'
+            encoding:
+              image: { contentType: image/* }
+              thumb: { contentType: image/webp }
+              original: { contentType: image/* }
+              live_video: { contentType: video/mp4, video/quicktime }
+      responses:
+        '200':
+          description: 已接收上传，AList/备份可能在后台继续
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '500': { $ref: '#/components/responses/ServerError' }
+  /mounts:
+    get:
+      tags: [Mounts]
+      summary: 获取当前账号可见挂载点
+      description: 需要 upload 或 read 作用域。返回值不会包含存储凭据。
+      security:
+        - bearerAuth: [upload]
+        - bearerAuth: [read]
+      responses:
+        '200':
+          description: 挂载点列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Mount' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+  /settings/compression:
+    get:
+      tags: [Settings]
+      summary: 读取全局压缩策略
+      description: 需要 upload 或 read 作用域。API token 只能读取，不能通过 PUT 修改。
+      security:
+        - bearerAuth: [upload]
+        - bearerAuth: [read]
+      responses:
+        '200':
+          description: 压缩策略
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/CompressionPolicy' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+  /images:
+    get:
+      tags: [Images]
+      summary: 分页列出图片
+      description: 需要 read。普通用户和 API token 只看到 uploader_id 属于自己的记录；管理员 JWT 会话可看全站。
+      security:
+        - bearerAuth: [read]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - name: q
+          in: query
+          description: 按 image_key 或原文件名搜索
+          schema: { type: string }
+        - name: mine
+          in: query
+          description: 管理员 JWT 可用 1 限制为本人记录
+          schema: { type: string, enum: ['0', '1'] }
+      responses:
+        '200':
+          description: 图片分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+  /images/{image_key}:
+    parameters:
+      - $ref: '#/components/parameters/ImageKey'
+    patch:
+      tags: [Images]
+      summary: 修改本人图片描述
+      security:
+        - bearerAuth: [write]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                description: { type: [string, 'null'], maxLength: 500 }
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Images]
+      summary: 删除本人图片（软删除）
+      description: 此端点按 image_key 删除；旧版客户端也可使用 DELETE /images/{id}。
+      security:
+        - bearerAuth: [write]
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /images/{image_key}/backups:
+    get:
+      tags: [Images]
+      summary: 查询本人图片的备份状态
+      security:
+        - bearerAuth: [read]
+      parameters:
+        - $ref: '#/components/parameters/ImageKey'
+      responses:
+        '200':
+          description: 备份状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/BackupStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Images]
+      summary: 手动备份本人图片的全部对象
+      description: 展示对象及 thumb/archive/live 变体都会传到配置的备份挂载点。
+      security:
+        - bearerAuth: [write]
+      responses:
+        '200':
+          description: 备份结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, results]
+                properties:
+                  success: { type: boolean, const: true }
+                  results:
+                    type: array
+                    items: { $ref: '#/components/schemas/BackupResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /stats:
+    get:
+      tags: [Images]
+      summary: 查询当前账号统计
+      description: 需要 read；普通用户和 token 的图片计数与大小只包含本人图片。
+      security:
+        - bearerAuth: [read]
+      responses:
+        '200':
+          description: 统计结果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Stats' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+  /images/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 图片记录数值 ID
+        schema: { type: integer, format: int64 }
+    delete:
+      tags: [Images]
+      summary: 按记录 ID 删除本人图片（兼容端点）
+      security:
+        - bearerAuth: [write]
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /direct/{image_key}:
+    get:
+      tags: [Public media]
+      summary: 获取图片公开直链 JSON
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ImageKey'
+        - $ref: '#/components/parameters/Variant'
+      responses:
+        '200':
+          description: 直链
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, url]
+                properties:
+                  success: { type: boolean }
+                  url: { type: string, format: uri }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /img/{image_key}:
+    get:
+      tags: [Public media]
+      summary: 获取图片或变体二进制内容
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ImageKey'
+        - $ref: '#/components/parameters/Variant'
+      responses:
+        '200':
+          description: 图片（variant=live 时可能是视频）
+          content:
+            image/*: {}
+            video/mp4: {}
+            video/quicktime: {}
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: API token or JWT
+      description: Authorization: Bearer <token>
+  parameters:
+    ImageKey:
+      name: image_key
+      in: path
+      required: true
+      schema: { type: string }
+    Variant:
+      name: variant
+      in: query
+      description: 省略为展示图；thumb 缺失时回退展示图
+      schema: { type: string, enum: [thumb, archive, live] }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+  responses:
+    BadRequest:
+      description: 请求参数或上传内容无效
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Unauthorized:
+      description: Bearer 缺失或无效
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    InsufficientScope:
+      description: 令牌作用域不足或令牌不可用于该接口
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: 资源不存在或对当前身份不可见
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    PayloadTooLarge:
+      description: 文件或请求超过大小限制
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ServerError:
+      description: 服务端错误
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        code: { type: string, examples: [insufficient_scope, token_not_allowed, migration_required] }
+        detail: { type: string }
+    SuccessResponse:
+      type: object
+      required: [success]
+      properties:
+        success: { type: boolean, const: true }
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string }
+        password: { type: string, format: password }
+    RegisterRequest:
+      $ref: '#/components/schemas/LoginRequest'
+    LoginResponse:
+      type: object
+      required: [token, user]
+      properties:
+        token: { type: string }
+        user:
+          type: object
+          required: [id, username, role]
+          properties:
+            id: { type: string }
+            username: { type: string }
+            role: { type: string, enum: [admin, user] }
+    UploadForm:
+      type: object
+      required: [image]
+      properties:
+        image:
+          type: string
+          format: binary
+          description: 展示图，最多 50 MiB
+        thumb:
+          type: string
+          format: binary
+          description: WebP 缩略图，最多 2 MiB
+        original:
+          type: string
+          format: binary
+          description: 可选存档原图，最多 50 MiB
+        live_video:
+          type: string
+          format: binary
+          description: 可选 MP4/MOV 动态视频，最多 50 MiB
+        meta:
+          type: string
+          description: JSON 字符串；client_processed=true 表示展示图已由客户端处理
+        mount_key: { type: string }
+        is_private: { type: string, enum: ['0', '1'], default: '0' }
+    Links:
+      type: object
+      required: [url, thumb, archive, live, markdown, html, bbcode]
+      properties:
+        url: { type: string, format: uri }
+        thumb: { type: [string, 'null'], format: uri }
+        archive: { type: [string, 'null'], format: uri }
+        live: { type: [string, 'null'], format: uri }
+        markdown: { type: string }
+        html: { type: string }
+        bbcode: { type: string }
+    UploadVariants:
+      type: object
+      properties:
+        thumb: { type: [string, 'null'] }
+        archive: { type: [string, 'null'] }
+        live: { type: [string, 'null'] }
+    UploadResponse:
+      type: object
+      required: [success, image_key, url, direct_url, links, variants, warnings]
+      properties:
+        success: { type: boolean, const: true }
+        image_key: { type: string }
+        url: { type: string }
+        direct_url: { type: string, format: uri }
+        upload_path: { type: string }
+        backup_count: { type: integer, minimum: 0 }
+        variants: { $ref: '#/components/schemas/UploadVariants' }
+        links: { $ref: '#/components/schemas/Links' }
+        original_size: { type: integer, format: int64 }
+        stored_size: { type: integer, format: int64 }
+        process_mode: { type: string, enum: [client, server, none] }
+        warnings:
+          type: array
+          items: { type: string }
+    ImageRow:
+      type: object
+      required: [id, image_key, file_size, variants, links]
+      properties:
+        id: { type: integer, format: int64 }
+        image_key: { type: string }
+        mount_key: { type: string }
+        upload_path: { type: [string, 'null'] }
+        is_private: { type: integer, enum: [0, 1] }
+        original_name: { type: [string, 'null'] }
+        description: { type: [string, 'null'] }
+        file_size: { type: [integer, 'null'], format: int64 }
+        mime_type: { type: [string, 'null'] }
+        uploaded_at: { type: string, format: date-time }
+        last_accessed_at: { type: [string, 'null'], format: date-time }
+        uploader: { type: [string, 'null'] }
+        original_size: { type: [integer, 'null'], format: int64 }
+        is_live: { type: integer, enum: [0, 1] }
+        process_mode: { type: [string, 'null'], enum: [client, server, none] }
+        width: { type: [integer, 'null'] }
+        height: { type: [integer, 'null'] }
+        variants:
+          type: array
+          items: { type: string, enum: [thumb, archive, live] }
+        links: { $ref: '#/components/schemas/Links' }
+    ImageListResponse:
+      type: object
+      required: [data, total, page, limit, pages]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ImageRow' }
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+        pages: { type: integer }
+    Mount:
+      type: object
+      properties:
+        id: { type: integer }
+        provider_id: { type: integer }
+        provider_key: { type: string }
+        provider_name: { type: string }
+        mount_key: { type: string }
+        mount_name: { type: string }
+        mount_path: { type: string }
+        is_backup: { type: integer, enum: [0, 1] }
+        backup_for: { type: [string, 'null'] }
+        is_public: { type: integer, enum: [0, 1] }
+        owner_id: { type: [string, 'null'] }
+        status: { type: integer, enum: [0, 1] }
+    BackupStatus:
+      type: object
+      properties:
+        mount_key: { type: string }
+        mount_name: { type: string }
+        mount_path: { type: string }
+        provider_name: { type: string }
+        status: { type: [integer, 'null'], enum: [0, 1, 2, 3, null] }
+        error_msg: { type: [string, 'null'] }
+        created_at: { type: [string, 'null'], format: date-time }
+        completed_at: { type: [string, 'null'], format: date-time }
+    BackupResult:
+      type: object
+      properties:
+        mount_key: { type: string }
+        status: { type: string, enum: [success, skipped, failed] }
+        message: { type: string }
+    Stats:
+      type: object
+      properties:
+        total_images: { type: integer }
+        total_size: { type: integer, format: int64 }
+        total_original_size: { type: integer, format: int64 }
+        today_uploads: { type: integer }
+        backup_success: { type: integer }
+        backup_failed: { type: integer }
+        backup_pending: { type: integer }
+        total_users: { type: integer }
+        total_providers: { type: integer }
+        total_mounts: { type: integer }
+        backup_mounts: { type: integer }
+    CompressionPolicy:
+      type: object
+      required: [enabled, display, fallback_format, thumb, archive, allow_user_override, strip_metadata, live, api_upload_policy]
+      properties:
+        enabled: { type: boolean }
+        display:
+          type: object
+          required: [format, quality, effort, max_edge]
+          properties:
+            format: { type: string, enum: [avif, webp] }
+            quality: { type: integer, minimum: 1, maximum: 100 }
+            effort: { type: integer, minimum: 0, maximum: 9 }
+            max_edge: { type: integer, minimum: 0, maximum: 16384 }
+        fallback_format: { type: string, enum: [webp] }
+        thumb:
+          type: object
+          properties:
+            format: { type: string, enum: [webp] }
+            quality: { type: integer, minimum: 1, maximum: 100 }
+            max_edge: { type: integer, minimum: 64, maximum: 1024 }
+        archive:
+          type: object
+          properties:
+            mode: { type: string, enum: [off, optional, always] }
+            default_on: { type: boolean }
+        allow_user_override: { type: boolean }
+        strip_metadata: { type: boolean }
+        live:
+          type: object
+          properties:
+            mode: { type: string, enum: [strip, keep] }
+        api_upload_policy: { type: string, enum: [keep, server_transcode] }
