@@ -107,13 +107,18 @@ jobs:
           trap 'docker rm -f imgbed-runtime imgbed-db >/dev/null 2>&1 || true; docker network rm imgbed-ci >/dev/null 2>&1 || true' EXIT
           docker run -d --name imgbed-db --network imgbed-ci \
             -e MYSQL_ROOT_PASSWORD=ci-only-root-password \
-            -e MYSQL_DATABASE=imagehost -e MYSQL_USER=imgbed -e MYSQL_PASSWORD=ci-only-db-password mysql:8.4
+            -e MYSQL_DATABASE=imagehost -e MYSQL_USER=imgbed -e MYSQL_PASSWORD=ci-only-db-password \
+            mysql:8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378 --mysql-native-password=ON
           ready=false
           for i in {1..60}; do
-            if docker exec imgbed-db mysqladmin ping -h 127.0.0.1 -uroot -pci-only-root-password --silent; then ready=true; break; fi
+            if docker exec -e MYSQL_PWD=ci-only-root-password imgbed-db mysql -h 127.0.0.1 -uroot --execute='SELECT 1'; then ready=true; break; fi
             sleep 2
           done
           test "$ready" = true
+          # Isolated CI-only fixture. Production never enables unauthenticated
+          # RSA-key retrieval to accommodate a database with caching_sha2 auth.
+          docker exec -e MYSQL_PWD=ci-only-root-password imgbed-db mysql -uroot \
+            --execute="ALTER USER 'imgbed'@'%' IDENTIFIED WITH mysql_native_password BY 'ci-only-db-password';"
           docker run -d --name imgbed-runtime --network imgbed-ci --read-only --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
             --tmpfs /app/server/uploads:rw,noexec,nosuid,size=180m,uid=1000,gid=1000,mode=0700 \
