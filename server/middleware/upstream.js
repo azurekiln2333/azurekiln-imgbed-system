@@ -8,6 +8,7 @@ const MAX_OBJECT_BYTES = 64 * 1024 * 1024;
 
 function publicAddress(address) {
     if (net.isIP(address) === 4) {
+        if (address === '168.63.129.16') return false; // Azure platform/metadata virtual IP
         const [a, b] = address.split('.').map(Number);
         return a !== 0 && a !== 10 && a !== 127 && a < 224
             && !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b <= 31)

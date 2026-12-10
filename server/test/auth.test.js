@@ -223,6 +223,16 @@ test('limiter is bounded, hashes keys, fails closed at capacity and expires old 
     assert.equal(calls, 3);
 });
 
+test('public parser/auth work is bounded by an IP-wide API budget', async t => {
+    const db = userDb();
+    const base = await listen(t, createApp(db, CONFIG));
+    for (let i = 0; i < 300; i++) assert.equal((await fetch(`${base}/api/auth/config`)).status, 200);
+    const response = await fetch(`${base}/api/auth/config`);
+    assert.equal(response.status, 429); assert.equal((await response.json()).code, 'rate_limited');
+    assert.ok(Number(response.headers.get('retry-after')) > 0);
+    assert.equal(db.statements.length, 0);
+});
+
 test('API response headers, JSON limits, malformed bodies and errors never expose internals', async t => {
     const db = userDb();
     const app = createApp(db, { ...CONFIG, corsOrigins: ['https://allowed.example'] });

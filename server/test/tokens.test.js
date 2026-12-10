@@ -289,6 +289,19 @@ test('real database failures never grant fallback permissions or retry unsafe mu
     }
 });
 
+test('token creation rate limits are per user and run before invalid bodies can reach storage', async t => {
+    const db = createDb();
+    const base = await startApp(t, db);
+    for (let i = 0; i < 30; i++) {
+        assert.equal((await fetch(`${base}/api/tokens`, { method: 'POST', headers: headers(), body: '{}' })).status, 400);
+    }
+    const response = await fetch(`${base}/api/tokens`, { method: 'POST', headers: headers(), body: '{"name":"blocked"}' });
+    assert.equal(response.status, 429);
+    assert.equal((await response.json()).code, 'rate_limited');
+    assert.ok(Number(response.headers.get('retry-after')) > 0);
+    assert.equal(db.statements.some(row => /INSERT INTO/.test(row.sql)), false);
+});
+
 test('the incremental migration and fresh database use the same additive scope DDL', async () => {
     const [migration, schema] = await Promise.all([
         readFile(join(__dirname, '../migrate-token-scopes.sql'), 'utf8'),

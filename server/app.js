@@ -8,6 +8,7 @@ const jwt = require('jsonwebtoken');
 const { normalizeBaseUrl } = require('./utils/publicUrl');
 const { authMiddleware } = require('./middleware/auth');
 const { safeLog } = require('./middleware/security');
+const { createRateLimiter } = require('./middleware/rateLimit');
 const { createAuthRouter, bootstrapAdmin } = require('./routes/auth');
 const { createUploadRouter } = require('./routes/upload');
 const { createImageRouter } = require('./routes/images');
@@ -75,6 +76,9 @@ function createApp(db, CONFIG) {
         res.setHeader('Cache-Control', 'no-store');
         next();
     });
+    // Bound unauthenticated parser/auth/database work as well as route-specific
+    // budgets. Multi-process deployments still need an aggregate edge limit.
+    app.use(createRateLimiter({ windowMs: 60000, max: 300 }));
     const origins = CONFIG.corsOrigins || ['*'];
     // Bearer-only API: no ambient cookie authentication and no credentialed
     // CORS. A wildcard is intentional for third-party upload clients.

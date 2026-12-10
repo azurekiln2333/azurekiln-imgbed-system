@@ -434,6 +434,36 @@ test('manual backup errors and stored legacy status records cannot disclose sign
     assert.equal((await status.json()).data[0].error_msg, '备份失败，请检查存储配置');
 });
 
+test('manual backup admission remains occupied while background storage work is running', async t => {
+    const { base } = await startApp(t);
+    let unblock;
+    let markEntered;
+    const blocked = new Promise(resolve => { unblock = resolve; });
+    const entered = new Promise(resolve => { markEntered = resolve; });
+    t.after(() => unblock());
+    let first = true;
+    t.mock.method(alist, 'getToken', async () => {
+        if (first) { first = false; markEntered(); await blocked; }
+        return 'main-token';
+    });
+    const active = fetch(`${base}/images/alice.avif/backup`, { method: 'POST', headers: auth() });
+    await entered;
+    const concurrent = await fetch(`${base}/images/alice.avif/backup`, { method: 'POST', headers: auth() });
+    assert.equal(concurrent.status, 503);
+    unblock();
+    assert.equal((await active).status, 200);
+    assert.equal((await fetch(`${base}/images/alice.avif/backup`, { method: 'POST', headers: auth() })).status, 200);
+});
+
+test('manual backup rate limits reject repeated work before further image queries', async t => {
+    const { base, db } = await startApp(t, { noMounts: true });
+    for (let i = 0; i < 5; i++) assert.equal((await fetch(`${base}/images/alice.avif/backup`, { method: 'POST', headers: auth() })).status, 400);
+    const before = db.statements.filter(row => /FROM image_images/.test(row.sql)).length;
+    const limited = await fetch(`${base}/images/alice.avif/backup`, { method: 'POST', headers: auth() });
+    assert.equal(limited.status, 429); assert.equal((await limited.json()).code, 'rate_limited');
+    assert.equal(db.statements.filter(row => /FROM image_images/.test(row.sql)).length, before);
+});
+
 test('user management rejects every API token method before any user-table query', async t => {
     const { base, db } = await startApp(t);
     for (const [method, path] of [['GET', '/users'], ['POST', '/users'], ['PUT', '/users/bob/status'], ['DELETE', '/users/bob']]) {

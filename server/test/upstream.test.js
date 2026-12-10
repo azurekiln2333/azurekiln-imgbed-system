@@ -18,7 +18,7 @@ test('storage path and URL validators reject traversal, separators, controls and
 
 test('untrusted signed URLs cannot target metadata/private networks or alternate provider ports', () => {
     for (const url of [
-        'http://169.254.169.254/latest/meta-data', 'http://10.1.2.3/file', 'http://192.168.1.2/file',
+        'http://169.254.169.254/latest/meta-data', 'http://168.63.129.16/metadata', 'http://10.1.2.3/file', 'http://192.168.1.2/file',
         'http://172.16.0.1/file', 'http://100.64.0.1/file', 'http://2130706433/file',
         'http://127.0.0.1:8080/private', 'http://localhost/file', 'http://[::1]/file',
         'http://[::ffff:127.0.0.1]/file', 'http://[fe80::1]/file', 'http://[fc00::1]/file',
