@@ -208,6 +208,11 @@ function createImageRouter(db, CONFIG, authMiddleware) {
     router.get('/img/:image_key', serve(false));
 
     router.get('/images', authMiddleware, requireScope('read'), async (req, res) => {
+        for (const name of ['page', 'limit']) {
+            if (req.query[name] !== undefined && (typeof req.query[name] !== 'string' || !/^\d{1,15}$/.test(req.query[name]))) {
+                return res.status(400).json({ error: '分页参数无效' });
+            }
+        }
         const page = Math.min(1000000, Math.max(1, parseInt(req.query.page, 10) || 1));
         const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
         if (req.query.q !== undefined && (typeof req.query.q !== 'string' || req.query.q.length > 255)) return res.status(400).json({ error: '搜索条件无效' });

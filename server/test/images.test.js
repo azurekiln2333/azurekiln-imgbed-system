@@ -160,7 +160,7 @@ test('variant URL resolution reuses provider login credentials', async t => {
     const response = await fetch(`${base}/direct/${KEY}?variant=archive`);
     assert.deepEqual(await response.json(), { success: true, url: 'https://provider.example/d/mount/photo.orig.jpg' });
     assert.deepEqual(external.tokens[0], [
-        { api_host: 'https://provider.example', alist_username: 'alice', alist_password: 'secret' },
+        { api_host: 'https://provider.example', api_token: undefined, alist_username: 'alice', alist_password: 'secret' },
         {},
     ]);
     assert.deepEqual(external.fileInfo[0], ['https://provider.example', 'resolved-token', '/mount/photo.orig.jpg', false]);
@@ -397,7 +397,9 @@ test('image lists clamp expensive limits/pages and reject structured searches', 
     const page = db.statements.find(row => /LIMIT \? OFFSET \?/.test(row.sql));
     assert.deepEqual(page.params, [100, 99999900]);
     const before = db.statements.length;
-    assert.equal((await fetch(`${base}/images?q[password]=secret`, { headers: AUTH })).status, 400);
+    for (const query of ['q[password]=secret', 'page[toString]=bad', 'limit[toString][value]=1', 'page=1&page=2', 'page=-1']) {
+        assert.equal((await fetch(`${base}/images?${query}`, { headers: AUTH })).status, 400);
+    }
     assert.equal(db.statements.length, before);
 });
 

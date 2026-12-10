@@ -5,8 +5,9 @@ const mysql = require('mysql2/promise');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const jwt = require('jsonwebtoken');
+const { normalizeBaseUrl } = require('./utils/publicUrl');
 const { authMiddleware } = require('./middleware/auth');
-const { safeLog, httpUrl } = require('./middleware/security');
+const { safeLog } = require('./middleware/security');
 const { createAuthRouter, bootstrapAdmin } = require('./routes/auth');
 const { createUploadRouter } = require('./routes/upload');
 const { createImageRouter } = require('./routes/images');
@@ -29,11 +30,13 @@ function createConfig(env = process.env) {
         if (origin !== '*' && new URL(origin).origin !== origin) throw new Error('CORS_ORIGINS 必须包含有效的完整来源');
         if (origin !== '*' && !/^https?:\/\//.test(origin)) throw new Error('CORS_ORIGINS 仅支持 HTTP(S)');
     }
-    const publicBaseUrl = (env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
-    if (publicBaseUrl) {
-        const parsed = httpUrl(publicBaseUrl);
-        if (parsed.search) throw new Error('PUBLIC_BASE_URL 不允许查询参数');
-    }
+    const publicBaseUrl = env.PUBLIC_BASE_URL ? normalizeBaseUrl(env.PUBLIC_BASE_URL) : '';
+    if (env.DB_SSL && !['true', 'false'].includes(env.DB_SSL)) throw new Error('DB_SSL 必须为 true 或 false');
+    const dbTls = env.DB_SSL === 'true' ? {
+        rejectUnauthorized: true, minVersion: 'TLSv1.2',
+        ...(env.DB_SSL_CA_FILE ? { ca: fs.readFileSync(env.DB_SSL_CA_FILE, 'utf8') } : {}),
+    } : undefined;
+    const serverPublicKey = env.DB_SERVER_PUBLIC_KEY_FILE ? fs.readFileSync(env.DB_SERVER_PUBLIC_KEY_FILE, 'utf8') : undefined;
     return {
         port: Number(env.PORT) || 4000,
         publicBaseUrl,
@@ -46,7 +49,12 @@ function createConfig(env = process.env) {
         db: {
             host: env.DB_HOST || 'localhost', port: Number(env.DB_PORT) || 3306,
             user: env.DB_USER || 'root', password: env.DB_PASSWORD || '', database: env.DB_NAME || 'imagehost',
-            waitForConnections: true, connectionLimit: Number(env.DB_CONNECTION_LIMIT) || 10, charset: 'utf8mb4',
+            waitForConnections: true, connectionLimit: Math.min(100, Math.max(1, Number(env.DB_CONNECTION_LIMIT) || 10)), queueLimit: 100,
+            charset: 'utf8mb4', flags: ['-LOCAL_FILES'],
+            // mysql2 deliberately refuses unauthenticated RSA-key retrieval.
+            // Use verified TLS, a pinned public key, or a local Unix socket.
+            allowPublicKeyRetrieval: false, ssl: dbTls, serverPublicKey,
+            ...(env.DB_SOCKET_PATH ? { socketPath: env.DB_SOCKET_PATH } : {}),
         },
         defaultAlist: {
             url: env.ALIST_URL || 'http://localhost:5244', token: env.ALIST_TOKEN || '',

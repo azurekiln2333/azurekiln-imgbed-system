@@ -107,8 +107,8 @@ function createTokenRouter(db, authMiddleware) {
         const hasStatus = Object.prototype.hasOwnProperty.call(body, 'status');
         const hasScopes = Object.prototype.hasOwnProperty.call(body, 'scopes');
         if (!hasStatus && !hasScopes) return res.status(400).json({ error: '请提供状态或权限范围' });
-        const status = Number(body.status);
         if (hasStatus && ![0, 1, '0', '1'].includes(body.status)) return res.status(400).json({ error: '状态只能是 0 或 1' });
+        const status = hasStatus ? Number(body.status) : undefined;
         const scopes = hasScopes ? validateScopes(body.scopes) : null;
         if (hasScopes && !scopes) return res.status(400).json({ error: '权限范围必须是 upload、read、write 中至少一项' });
 

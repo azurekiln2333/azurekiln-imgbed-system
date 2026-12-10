@@ -34,8 +34,8 @@ function userDb(users = []) {
             return [{ affectedRows: 1 }];
         }
         if (/WHERE username =/.test(sql)) return [db.users.filter(user => user.username === params[0])];
-        if (/FROM users WHERE id/.test(sql)) return [db.users.filter(user => user.id === params[0]).map(user => ({ ...user }))];
-        if (/FROM user_api_tokens/.test(sql)) return [[]];
+        if (/^SELECT .*FROM users WHERE id/.test(sql)) return [db.users.filter(user => user.id === params[0]).map(user => ({ ...user }))];
+        if (/^SELECT .*FROM user_api_tokens/.test(sql)) return [[]];
         if (/FROM users ORDER BY/.test(sql)) return [db.users.map(({ id, username, status }) => ({ id, username, status }))];
         if (/UPDATE users SET status/.test(sql)) { db.users.find(user => user.id === params[1]).status = params[0]; return [{ affectedRows: 1 }]; }
         if (/DELETE FROM user_api_tokens/.test(sql)) return [{ affectedRows: 1 }];
@@ -66,6 +66,12 @@ test('production rejects weak/default/missing JWT secrets and invalid expiry/bas
     }
     for (const origin of ['https://host/path', 'javascript:alert(1)', 'https://user:secret@host']) assert.throws(() => createConfig({ ...env, CORS_ORIGINS: origin }));
     assert.deepEqual(createConfig({ ...env, CORS_ORIGINS: 'https://one.example,https://two.example' }).corsOrigins, ['https://one.example', 'https://two.example']);
+    const secure = createConfig({ ...env, DB_SSL: 'true', DB_CONNECTION_LIMIT: '999999' }).db;
+    assert.deepEqual(secure.ssl, { rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+    assert.equal(secure.allowPublicKeyRetrieval, false); assert.deepEqual(secure.flags, ['-LOCAL_FILES']);
+    assert.equal(secure.connectionLimit, 100); assert.equal(secure.queueLimit, 100);
+    assert.equal(createConfig({ DB_SOCKET_PATH: '/run/mysqld/mysqld.sock' }).db.socketPath, '/run/mysqld/mysqld.sock');
+    assert.throws(() => createConfig({ DB_SSL: 'yes' }), /DB_SSL/);
 });
 
 test('JWT authentication pins HS256, requires expiry and reloads bans/deletions/roles on every call', async t => {

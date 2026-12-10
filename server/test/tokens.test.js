@@ -175,7 +175,7 @@ test('list, scope edit, status toggle and delete stay scoped to the owner', asyn
 test('PUT requires a valid status or nonempty scope subset, without partial updates on invalid input', async t => {
     const db = createDb({ tokens: [storedToken()] });
     const base = await startApp(t, db);
-    for (const body of [null, [], {}, { unknown: true }, { status: 5 }, { status: null }, { status: false }, { status: '' }, { scopes: [] }, { scopes: 'read' }, { scopes: ['read', 'bad'] }, { status: 0, scopes: [] }]) {
+    for (const body of [null, [], {}, { unknown: true }, { status: 5 }, { status: null }, { status: false }, { status: { toString: null } }, { status: { valueOf: 0, toString: {} } }, { status: '' }, { scopes: [] }, { scopes: 'read' }, { scopes: ['read', 'bad'] }, { status: 0, scopes: [] }]) {
         assert.equal((await fetch(`${base}/api/tokens/1`, { method: 'PUT', headers: headers(), body: JSON.stringify(body) })).status, 400, JSON.stringify(body));
     }
     assert.equal(db.tokens[0].status, 1);
