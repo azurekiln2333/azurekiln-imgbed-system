@@ -37,3 +37,31 @@ test('compatible AVIF brand takes precedence over generic mif1 HEIF brand', () =
   assert.equal(sniffImageFormat(bytes('\0\0\0\x14ftypisom\0\0\0\0mp42')), null)
   assert.equal(sniffImageFormat(box.subarray(0, 7)), null)
 })
+
+test('prototype property names are not accepted formats', () => {
+  for (const name of ['photo.constructor', 'photo.__proto__', 'photo.toString']) {
+    assert.equal(isAcceptedFile({ name, type: '' }), false)
+  }
+  assert.equal(isAcceptedFile({ name: 'photo', type: '__proto__' }), false)
+  assert.equal(mimeForFormat('__proto__'), 'application/octet-stream')
+  assert.equal(sniffImageFormat(null), null)
+})
+
+test('SVG comment scanning is linear and rejects unterminated or nested noise', () => {
+  assert.equal(sniffImageFormat(bytes('<!--'.repeat(5000) + '-->'.repeat(5000))), null)
+  assert.equal(sniffImageFormat(bytes('<!--x-->'.repeat(5000) + '<svg>')), 'svg')
+  assert.equal(sniffImageFormat(bytes('<!--x-->'.repeat(5000) + 'no image')), null)
+  assert.equal(sniffImageFormat(bytes('<?xml unfinished')), null)
+  assert.equal(sniffImageFormat(bytes('<!-- unfinished <svg>')), null)
+})
+
+test('a huge declared ftyp brand table is bounded to the header window', () => {
+  const box = new Uint8Array(8192)
+  const view = new DataView(box.buffer)
+  view.setUint32(0, box.length)
+  box.set(bytes('ftypisom'), 4)
+  box.set(bytes('avif'), 8188)
+  assert.equal(sniffImageFormat(box), null)
+  box.set(bytes('avif'), 16)
+  assert.equal(sniffImageFormat(box), 'avif')
+})

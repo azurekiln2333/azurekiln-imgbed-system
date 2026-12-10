@@ -148,3 +148,27 @@ test('decode failures cannot block an upload; memory guard and policy settings r
   assert.deepEqual(fixture.calls[1], { format: 'webp', quality: 80, effort: 7, maxEdge: 1200 })
   await assert.rejects(fixture.prepare(file(Buffer.from('video'), 'clip.mp4', 'video/mp4'), {}), /不支持/)
 })
+
+test('file guards run before reading bytes or decoding', async () => {
+  const fixture = harness()
+  const empty = file(Buffer.alloc(0))
+  empty.arrayBuffer = () => { throw new Error('must not read empty file') }
+  await assert.rejects(fixture.prepare(empty, {}), /非空文件/)
+  const oversized = file()
+  Object.defineProperty(oversized, 'size', { value: 50 * 1024 * 1024 + 1 })
+  oversized.arrayBuffer = () => { throw new Error('must not read oversized file') }
+  await assert.rejects(fixture.prepare(oversized, { enabled: false }), /50MB/)
+  assert.deepEqual(fixture.calls, [])
+})
+
+test('invalid decoder pixel data falls back without constructing a worker', async () => {
+  const prepare = createUploadPreparer({
+    async decode() { return { pixels: { width: 20000, height: 20000, data: new Uint8ClampedArray(16) } } },
+    createEncoder() { throw new Error('must not encode invalid pixels') }
+  })
+  const input = file()
+  const result = await prepare(input, {})
+  assert.equal(result.display, input)
+  assert.equal(result.meta.client_processed, false)
+  assert.deepEqual(result.meta.warnings, ['encode_failed_passthrough'])
+})

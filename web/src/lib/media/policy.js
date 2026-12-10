@@ -12,14 +12,35 @@ export const DEFAULT_COMPRESSION_POLICY = {
 }
 
 export function mergeCompressionPolicy(policy = {}) {
-  const value = policy && typeof policy === 'object' ? policy : {}
+  const record = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  const value = record(policy)
+  const display = record(value.display)
+  const thumb = record(value.thumb)
+  const archive = record(value.archive)
+  const live = record(value.live)
+  const defaults = DEFAULT_COMPRESSION_POLICY
+  const boolean = (input, fallback) => typeof input === 'boolean' ? input : fallback
+  const number = (input, min, max, fallback) => Number.isInteger(input) && input >= min && input <= max ? input : fallback
+  const member = (input, allowed, fallback) => allowed.includes(input) ? input : fallback
+  // Rebuild the known schema instead of spreading arbitrary server/local data
+  // into codec settings (NaN/Infinity, string booleans and unknown keys).
   return {
-    ...DEFAULT_COMPRESSION_POLICY,
-    ...value,
-    display: { ...DEFAULT_COMPRESSION_POLICY.display, ...value.display },
-    thumb: { ...DEFAULT_COMPRESSION_POLICY.thumb, ...value.thumb },
-    archive: { ...DEFAULT_COMPRESSION_POLICY.archive, ...value.archive },
-    live: { ...DEFAULT_COMPRESSION_POLICY.live, ...value.live }
+    enabled: boolean(value.enabled, defaults.enabled),
+    display: {
+      format: member(display.format, ['avif', 'webp'], defaults.display.format),
+      quality: number(display.quality, 1, 100, defaults.display.quality),
+      effort: number(display.effort, 0, 9, defaults.display.effort),
+      max_edge: display.max_edge === 0 ? 0 : number(display.max_edge, 320, 16384, defaults.display.max_edge)
+    },
+    fallback_format: 'webp',
+    thumb: { format: 'webp', quality: number(thumb.quality, 1, 100, defaults.thumb.quality),
+      max_edge: number(thumb.max_edge, 64, 1024, defaults.thumb.max_edge) },
+    archive: { mode: member(archive.mode, ['off', 'optional', 'always'], defaults.archive.mode),
+      default_on: boolean(archive.default_on, defaults.archive.default_on) },
+    allow_user_override: boolean(value.allow_user_override, defaults.allow_user_override),
+    strip_metadata: boolean(value.strip_metadata, defaults.strip_metadata),
+    live: { mode: member(live.mode, ['strip', 'keep'], defaults.live.mode) },
+    api_upload_policy: member(value.api_upload_policy, ['keep', 'server_transcode'], defaults.api_upload_policy)
   }
 }
 

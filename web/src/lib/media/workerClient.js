@@ -1,4 +1,8 @@
+import { assertPixels, encodeSettings, validateEncodeResult } from './protocol.js'
+import { fitInside } from './geometry.js'
+
 const ENCODE_TIMEOUT = 120_000
+const MAX_QUEUED_ENCODES = 4
 
 function nativeWorker() {
   return new Worker(new URL('./encode.worker.js', import.meta.url), { type: 'module' })
@@ -12,6 +16,7 @@ export function createWorkerEncoder({ workerFactory = nativeWorker, timeout = EN
   let nextId = 0
   let disposed = false
   let queue = Promise.resolve()
+  let queued = 0
 
   function terminate() {
     if (worker) {
@@ -38,14 +43,13 @@ export function createWorkerEncoder({ workerFactory = nativeWorker, timeout = EN
     worker.onmessage = event => {
       const message = event.data
       if (!active || message?.id !== active.id) return
-      if (message.error) { settle(new Error(message.error)); return }
-      if (!(message.buffer instanceof ArrayBuffer) || !message.buffer.byteLength
-        || !Number.isSafeInteger(message.width) || message.width < 1
-        || !Number.isSafeInteger(message.height) || message.height < 1) {
-        settle(new Error('图片编码返回了无效数据'))
+      if (Object.hasOwn(message, 'error')) {
+        settle(new Error(typeof message.error === 'string' && message.error.length <= 256
+          ? message.error : '图片编码 Worker 返回了无效错误'))
         return
       }
-      settle(null, { buffer: message.buffer, width: message.width, height: message.height })
+      try { settle(null, validateEncodeResult(message, active.size)) }
+      catch (error) { settle(error) }
     }
     worker.onerror = event => {
       event.preventDefault?.()
@@ -60,11 +64,14 @@ export function createWorkerEncoder({ workerFactory = nativeWorker, timeout = EN
     return worker
   }
 
-  function run(pixels, { format, quality, effort, maxEdge = 0 }) {
+  function run(pixels, { format, quality, effort, maxEdge }) {
     if (disposed) return Promise.reject(new Error('图片编码器已关闭'))
     return new Promise((resolve, reject) => {
+      // Revalidate at dequeue time too (a caller may have detached the buffer).
+      try { assertPixels(pixels) } catch (error) { reject(error); return }
       const id = ++nextId
-      active = { id, resolve, reject, timer: setTimeout(() => settle(new Error('图片编码超时')), timeout) }
+      active = { id, resolve, reject, size: fitInside(pixels.width, pixels.height, maxEdge),
+        timer: setTimeout(() => settle(new Error('图片编码超时')), timeout) }
       try {
         // Structured clone retains pixels on the main thread for both a retry
         // after worker failure and the thumbnail. Only the result transfers.
@@ -78,7 +85,13 @@ export function createWorkerEncoder({ workerFactory = nativeWorker, timeout = EN
 
   return {
     encode(pixels, options) {
-      const result = queue.then(() => run(pixels, options))
+      if (disposed) return Promise.reject(new Error('图片编码器已关闭'))
+      if (queued >= MAX_QUEUED_ENCODES) return Promise.reject(new Error('图片编码队列已满'))
+      let settings
+      try { assertPixels(pixels); settings = encodeSettings(options) }
+      catch (error) { return Promise.reject(error) }
+      queued += 1
+      const result = queue.then(() => run(pixels, settings)).finally(() => { queued -= 1 })
       queue = result.catch(() => {})
       return result
     },

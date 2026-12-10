@@ -76,6 +76,22 @@ test('offset recovery searches nearby ftyp without corrupting unsupported files'
   assert.equal(splitMotionPhoto(jpeg()), null)
 })
 
+test('resource and bounds guards reject oversized metadata and incomplete still images', () => {
+  const clip = video()
+  const noEoi = Buffer.from(legacy())
+  noEoi[noEoi.length - clip.length - 1] = 0
+  assert.equal(detectMotionPhoto(noEoi), null)
+  const tooManySegments = Buffer.concat([Buffer.from([0xff, 0xd8]),
+    ...Array.from({ length: 257 }, () => jpeg('GCamera:MicroVideo="1"').subarray(2, -7)),
+    Buffer.from([0xff, 0xda, 0, 2, 0xff, 0xd9]), clip])
+  assert.equal(detectMotionPhoto(tooManySegments), null)
+  const forged = Buffer.concat([jpeg('<Container:Item Item:Semantic="Primary" Item:Length="0"/>'
+    + '<Container:Item Item:Semantic="Depth" Item:Length="9007199254740991"/>'
+    + `<Container:Item Item:Semantic="MotionPhoto" Item:Length="${clip.length}"/>`
+    + 'GCamera:MotionPhoto="1"'), clip])
+  assert.equal(detectMotionPhoto(forged), null)
+})
+
 test('byteOffset views and malformed JPEG/XMP are safe', () => {
   const source = legacy()
   const padded = Buffer.concat([Buffer.alloc(9), source, Buffer.alloc(3)])

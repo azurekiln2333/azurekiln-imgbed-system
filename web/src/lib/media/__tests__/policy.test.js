@@ -28,3 +28,15 @@ test('off and always archive modes cannot be overridden; live is admin-controlle
   assert.equal(resolveUploadOptions({ live: { mode: 'keep' } }, { keepLive: false }).keepLive, true)
   assert.equal(resolveUploadOptions({}, { displayFormat: 'jxl' }).displayFormat, 'avif')
 })
+
+test('policy boundary drops unknown keys and rejects non-finite or wrongly typed settings', () => {
+  const policy = mergeCompressionPolicy({
+    enabled: 'false', allow_user_override: 0, arbitrary: 'ignored',
+    display: { format: 'jxl', quality: Infinity, effort: NaN, max_edge: -1, arbitrary: true },
+    thumb: { format: 'avif', quality: '99', max_edge: 100000 },
+    archive: { mode: 'bogus', default_on: 'true' }, live: { mode: '__proto__' }
+  })
+  assert.deepEqual(policy, DEFAULT_COMPRESSION_POLICY)
+  assert.deepEqual(mergeCompressionPolicy(null), DEFAULT_COMPRESSION_POLICY)
+  assert.deepEqual(mergeCompressionPolicy({ display: null, thumb: [] }), DEFAULT_COMPRESSION_POLICY)
+})

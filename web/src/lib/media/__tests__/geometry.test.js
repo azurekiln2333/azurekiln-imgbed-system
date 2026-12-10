@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { codecOptions, fitInside, memoryResizePlan } from '../geometry.js'
+import { assertDimensions, codecOptions, fitInside, MAX_DECODED_PIXELS, MAX_SOURCE_PIXELS, memoryResizePlan } from '../geometry.js'
 
 test('fitInside keeps aspect ratio without enlarging, and bounds each edge', () => {
   assert.deepEqual(fitInside(4032, 3024, 480), { width: 480, height: 360 })
@@ -15,6 +15,16 @@ test('fitInside keeps aspect ratio without enlarging, and bounds each edge', () 
 test('over 60MP receives an 8192px memory guard before encoding', () => {
   assert.deepEqual(memoryResizePlan(12000, 9000), { width: 8192, height: 6144, memoryLimited: true })
   assert.deepEqual(memoryResizePlan(10000, 6000), { width: 10000, height: 6000, memoryLimited: false })
+  const square = memoryResizePlan(10000, 10000)
+  assert.equal(square.memoryLimited, true)
+  assert.ok(square.width <= 8192 && square.height <= 8192)
+  assert.ok(square.width * square.height <= MAX_DECODED_PIXELS)
+  for (const [width, height] of [[0, 5], [NaN, 5], [Infinity, 5], [1.5, 5], [Number.MAX_SAFE_INTEGER, 2], [12000, 12000], [32769, 1]]) {
+    assert.throws(() => memoryResizePlan(width, height))
+  }
+  assert.doesNotThrow(() => assertDimensions(12000, 10000, MAX_SOURCE_PIXELS))
+  assert.throws(() => assertDimensions(12000, 10000))
+  for (const edge of [-1, Infinity, NaN, '480', 20000]) assert.throws(() => fitInside(100, 100, edge))
 })
 
 test('policy effort maps to real jSquash speed and method options', () => {

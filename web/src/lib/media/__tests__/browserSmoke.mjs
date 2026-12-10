@@ -47,10 +47,14 @@ try {
 
   for (const mode of ['dev', 'production', 'production-isolated']) {
     const isolated = mode === 'production-isolated'
-    const headers = isolated ? {
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp'
-    } : {}
+    const headers = {
+      // Codecs and their WASM must work without CDN/remote script access.
+      'Content-Security-Policy': "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; img-src 'self' blob: data:; base-uri 'none'; frame-ancestors 'none'",
+      ...(isolated ? {
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'require-corp'
+      } : {})
+    }
     if (mode === 'dev') {
       server = await createServer({ server: { host: '127.0.0.1', port: 5187, strictPort: true, headers } })
       await server.listen()
@@ -58,6 +62,11 @@ try {
       server = await preview({ build: { outDir }, preview: { host: '127.0.0.1', port: 5187, strictPort: true, headers } })
     }
     const page = await browser.newPage()
+    const externalRequests = []
+    page.on('request', request => {
+      const url = new URL(request.url())
+      if (['http:', 'https:'].includes(url.protocol) && url.origin !== 'http://127.0.0.1:5187') externalRequests.push(url.origin)
+    })
     page.setDefaultTimeout(180_000)
     page.on('console', message => { if (message.type() === 'error') console.error(`[${mode}] ${message.text()}`) })
     page.on('pageerror', error => console.error(`[${mode}] ${error.message}`))
@@ -96,7 +105,15 @@ try {
       // Direct module-worker call exercises max_edge and real WASM resize.
       const encoder = createWorkerEncoder()
       let resized
+      const rejectedRequests = []
       try {
+        for (const [invalidPixels, options] of [
+          [{ data: pixels.data, width: 20000, height: 20000 }, { format: 'webp' }],
+          [pixels, { format: 'avif', maxEdge: Infinity }]
+        ]) {
+          try { await encoder.encode(invalidPixels, options); rejectedRequests.push(false) }
+          catch { rejectedRequests.push(true) }
+        }
         const encoded = await encoder.encode(pixels, { format: 'webp', quality: 75, effort: 4, maxEdge: 80 })
         const bitmap = await createImageBitmap(new Blob([encoded.buffer], { type: 'image/webp' }))
         resized = { width: bitmap.width, height: bitmap.height }
@@ -122,9 +139,20 @@ try {
         globalThis.createImageBitmap = nativeBitmap
         globalThis.Image = NativeImage
       }
-      return { isolated: globalThis.crossOriginIsolated, uploads, resized, heifDecodes }
+      const bomb = new Uint8Array(24)
+      bomb.set([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10])
+      bomb.set(new TextEncoder().encode('IHDR'), 12)
+      new DataView(bomb.buffer).setUint32(16, 0xffffffff)
+      new DataView(bomb.buffer).setUint32(20, 0xffffffff)
+      let bombRejected = false
+      try { await decodeImage(new Blob([bomb], { type: 'image/png' }), { format: 'png' }) }
+      catch { bombRejected = true }
+      return { isolated: globalThis.crossOriginIsolated, uploads, resized, heifDecodes, rejectedRequests, bombRejected }
     }, { entry: mode === 'dev' ? '/src/lib/media/__tests__/browserEntry.js' : '/media-smoke.js' })
     assert.equal(result.isolated, isolated)
+    assert.deepEqual(externalRequests, [], 'codecs must never fetch scripts or WASM from another origin')
+    assert.deepEqual(result.rejectedRequests, [true, true])
+    assert.equal(result.bombRejected, true)
     assert.deepEqual(result.uploads, ['avif', 'webp'].map(format => ({ format, warnings: [], width: 320, height: 240, thumbWidth: 64, thumbHeight: 48 })))
     assert.deepEqual(result.resized, { width: 80, height: 60 })
     assert.deepEqual(result.heifDecodes, [

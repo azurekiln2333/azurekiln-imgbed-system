@@ -20,7 +20,6 @@ function harness(handler, timeout = 1000) {
 }
 const pixels = { data: new Uint8ClampedArray(16), width: 2, height: 2 }
 const reply = (worker, message) => worker.onmessage({ data: { id: message.id, buffer: new ArrayBuffer(3), width: 2, height: 2 } })
-
 test('worker receives pixel contract and is reused for sequential encodes', async () => {
   const messages = []
   const { encoder, workers } = harness((worker, message) => { messages.push(message); queueMicrotask(() => reply(worker, message)) })
@@ -102,4 +101,57 @@ test('dispose cancels an in-flight request and clears its timeout', async () => 
   encoder.dispose()
   await assert.rejects(pending, /已关闭/)
   assert.equal(workers[0].terminated, true)
+})
+
+test('invalid pixels and codec settings never create a worker or clone buffers', async () => {
+  const { encoder, workers } = harness(() => { throw new Error('must not send') })
+  try {
+    for (const invalid of [null, {}, { ...pixels, width: NaN }, { ...pixels, width: Infinity },
+      { ...pixels, width: Number.MAX_SAFE_INTEGER, height: 2 },
+      { ...pixels, data: new Uint8ClampedArray(15) },
+      { ...pixels, data: new Uint8Array(16) },
+      { ...pixels, data: new Uint8ClampedArray(32).subarray(4, 20) }]) {
+      await assert.rejects(encoder.encode(invalid, { format: 'avif' }))
+    }
+    for (const options of [null, {}, { format: 'jpeg' }, { format: 'avif', quality: Infinity },
+      { format: 'avif', quality: '80' }, { format: 'webp', effort: -1 },
+      { format: 'webp', maxEdge: -1 }, { format: 'webp', maxEdge: 20000 }]) {
+      await assert.rejects(encoder.encode(pixels, options))
+    }
+    assert.equal(workers.length, 0)
+  } finally { encoder.dispose() }
+})
+
+test('mismatched result geometry, huge buffers and non-string errors discard the worker', async () => {
+  for (const payload of [
+    { buffer: new ArrayBuffer(3), width: 3, height: 2 },
+    { buffer: new ArrayBuffer(3), width: 2, height: Infinity },
+    { buffer: new ArrayBuffer(50 * 1024 * 1024 + 1), width: 2, height: 2 },
+    { error: { message: 'not a protocol string' } }, { error: 'x'.repeat(257) }
+  ]) {
+    const { encoder, workers } = harness((worker, message) => queueMicrotask(() => worker.onmessage({ data: { id: message.id, ...payload } })))
+    try {
+      await assert.rejects(encoder.encode(pixels, { format: 'webp' }))
+      assert.equal(workers[0].terminated, true)
+    } finally { encoder.dispose() }
+  }
+})
+
+test('stale responses cannot settle the current request', async () => {
+  const { encoder } = harness((worker, message) => queueMicrotask(() => {
+    worker.onmessage({ data: { id: message.id - 1, error: 'stale' } })
+    reply(worker, message)
+  }))
+  try { assert.equal((await encoder.encode(pixels, { format: 'webp' })).width, 2) }
+  finally { encoder.dispose() }
+})
+
+test('a bounded queue rejects excess work and dispose rejects all pending requests', async () => {
+  const { encoder, workers } = harness(() => {})
+  const requests = Array.from({ length: 4 }, () => encoder.encode(pixels, { format: 'webp' }))
+  const settled = Promise.allSettled(requests)
+  await assert.rejects(encoder.encode(pixels, { format: 'webp' }), /队列已满/)
+  encoder.dispose()
+  assert.ok((await settled).every(result => result.status === 'rejected'))
+  assert.ok(workers.length <= 1)
 })

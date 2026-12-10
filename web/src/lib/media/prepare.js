@@ -3,9 +3,10 @@ import { mergeCompressionPolicy, resolveUploadOptions } from './policy.js'
 import { detectMotionPhoto, splitMotionPhoto } from './motionPhoto.js'
 import { decodeImage } from './decode.js'
 import { createWorkerEncoder } from './workerClient.js'
+import { assertInputBlob, assertPixels, MAX_THUMB_BYTES } from './protocol.js'
+import { assertDimensions, MAX_SOURCE_PIXELS } from './geometry.js'
 
 const DISPLAYABLE_ORIGINALS = new Set(['jpeg', 'png', 'webp', 'avif'])
-const THUMB_MAX_BYTES = 2 * 1024 * 1024
 
 function outputName(name, format) {
   const stem = name.replace(/\.[^.]+$/, '') || 'image'
@@ -17,6 +18,8 @@ function outputName(name, format) {
 export function createUploadPreparer({ decode = decodeImage, createEncoder = createWorkerEncoder } = {}) {
   return async function prepareUpload(file, policy, options, onProgress) {
     if (!isAcceptedFile(file)) throw new Error('不支持的图片格式')
+    // Guard the public API too; the UI's file-size check is not a boundary.
+    assertInputBlob(file)
     const value = mergeCompressionPolicy(policy)
     const resolved = resolveUploadOptions(value, options)
     const progress = (stage, ratio) => onProgress?.({ stage, ratio })
@@ -66,6 +69,8 @@ export function createUploadPreparer({ decode = decodeImage, createEncoder = cre
     try {
       const decodeBlob = source.type === mime ? source : new Blob([source], { type: mime })
       decoded = await decode(decodeBlob, { format })
+      assertPixels(decoded?.pixels)
+      assertDimensions(decoded.sourceWidth || decoded.pixels.width, decoded.sourceHeight || decoded.pixels.height, MAX_SOURCE_PIXELS)
     } catch {
       if (format === 'gif') warn('thumb_failed')
       else { prepared.meta.client_processed = false; warn('encode_failed_passthrough') }
@@ -115,7 +120,7 @@ export function createUploadPreparer({ decode = decodeImage, createEncoder = cre
       try {
         const encoded = await encode({ format: 'webp', quality: value.thumb.quality, effort: 4, maxEdge: value.thumb.max_edge })
         const thumb = new Blob([encoded.buffer], { type: 'image/webp' })
-        if (thumb.size <= THUMB_MAX_BYTES) prepared.thumb = thumb
+        if (thumb.size > 0 && thumb.size <= MAX_THUMB_BYTES) prepared.thumb = thumb
         else warn('thumb_too_large')
       } catch { warn('thumb_failed') }
     } finally { encoder?.dispose() }

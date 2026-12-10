@@ -1,5 +1,9 @@
+import { MAX_FILE_BYTES } from './protocol.js'
+
 const XMP_HEADER = 'http://ns.adobe.com/xap/1.0/\0'
 const SEARCH_RADIUS = 64 * 1024
+const MAX_XMP_BYTES = 1024 * 1024
+const MAX_XMP_SEGMENTS = 256
 
 function textAt(bytes, start, end) {
   let text = ''
@@ -21,6 +25,7 @@ function lastIndexOf(bytes, text) {
 function xmpSegments(bytes) {
   const segments = []
   let offset = 2
+  let textBytes = 0
   while (offset + 1 < bytes.length) {
     if (bytes[offset] !== 0xff) break
     while (bytes[offset] === 0xff) offset += 1
@@ -34,6 +39,8 @@ function xmpSegments(bytes) {
     const end = offset + length
     if (marker === 0xe1 && start + XMP_HEADER.length <= end && matches(bytes, start, XMP_HEADER)) {
       const textStart = start + XMP_HEADER.length
+      textBytes += end - textStart
+      if (textBytes > MAX_XMP_BYTES || segments.length >= MAX_XMP_SEGMENTS) return []
       segments.push({ start: textStart, end, text: textAt(bytes, textStart, end) })
     }
     offset = end
@@ -56,26 +63,47 @@ function integer(value) {
 }
 
 function directoryVideo(text, fileLength) {
-  let entries = text.match(/<Container:Item\b[^>]*\/>|<Container:Item\b[^>]*>[\s\S]*?<\/Container:Item\s*>/g) || []
-  if (!entries.length) entries = text.match(/<rdf:li\b[^>]*\/>|<rdf:li\b[^>]*>[\s\S]*?<\/rdf:li\s*>/g) || []
-  const items = entries.map(entry => ({
-    semantic: xmlValue(entry, 'Item:Semantic'),
-    length: integer(xmlValue(entry, 'Item:Length')),
-    padding: integer(xmlValue(entry, 'Item:Padding')) || 0
-  }))
+  const items = []
+  const tag = text.includes('<Container:Item') ? 'Container:Item' : 'rdf:li'
+  let cursor = 0
+  for (;;) {
+    const start = text.indexOf(`<${tag}`, cursor)
+    if (start < 0) break
+    const boundary = text[start + tag.length + 1]
+    if (boundary && !/[\s/>]/.test(boundary)) { cursor = start + tag.length + 1; continue }
+    const close = text.indexOf('>', start + tag.length + 1)
+    if (close < 0 || close - start > 4096 || items.length >= 256) return null
+    let entry = text.slice(start, close + 1)
+    cursor = close + 1
+    if (!entry.endsWith('/>')) {
+      const end = text.indexOf(`</${tag}`, cursor)
+      if (end < 0 || end - start > 4096) return null
+      entry = text.slice(start, end)
+    }
+    const length = integer(xmlValue(entry, 'Item:Length'))
+    const rawPadding = xmlValue(entry, 'Item:Padding')
+    const padding = rawPadding === null ? 0 : integer(rawPadding)
+    if (length === null || length > fileLength || padding === null || padding > fileLength) return null
+    items.push({ semantic: xmlValue(entry, 'Item:Semantic'), length, padding })
+  }
+  if (items.length < 2 || items[0].semantic !== 'Primary') return null
   let end = fileLength
   for (let i = items.length - 1; i > 0; i -= 1) {
     const item = items[i]
-    if (item.length === null || item.length <= 0) return null
+    if (item.length <= 0) return null
     const start = end - item.length
-    if (start < 3) return null
+    if (start < 3 || start >= end) return null
     if (item.semantic === 'MotionPhoto') return { videoOffset: start, videoLength: item.length }
     end = start - items[i - 1].padding
+    if (end < 3) return null
   }
   return null
 }
 
 function validVideo(bytes, candidate) {
+  if (!Number.isSafeInteger(candidate.videoOffset) || !Number.isSafeInteger(candidate.videoLength)
+    || candidate.videoOffset < 3 || candidate.videoLength < 16
+    || candidate.videoOffset > bytes.length - candidate.videoLength) return null
   let offset = candidate.videoOffset
   const end = offset + candidate.videoLength
   const hasHeader = start => start >= 3 && start + 12 <= end && end <= bytes.length && matches(bytes, start + 4, 'ftyp')
@@ -89,7 +117,12 @@ function validVideo(bytes, candidate) {
     if (!found) return null
   }
   const stillLength = candidate.source === 'samsung_sef' ? candidate.stillLength : offset
-  if (stillLength < 3 || stillLength > offset || end <= offset) return null
+  if (!Number.isSafeInteger(stillLength) || stillLength < 3 || stillLength > offset || end <= offset) return null
+  let hasEoi = false
+  for (let i = stillLength - 2; i >= 2; i -= 1) {
+    if (bytes[i] === 0xff && bytes[i + 1] === 0xd9) { hasEoi = true; break }
+  }
+  if (!hasEoi) return null
   return {
     source: candidate.source,
     videoOffset: offset,
@@ -101,7 +134,7 @@ function validVideo(bytes, candidate) {
 
 // Pure Uint8Array counterpart of server/utils/motionPhoto.js; no DOM or Buffer.
 export function detectMotionPhoto(bytes) {
-  if (!(bytes instanceof Uint8Array) || bytes.length < 3
+  if (!(bytes instanceof Uint8Array) || bytes.length < 3 || bytes.length > MAX_FILE_BYTES
     || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return null
 
   for (const { text } of xmpSegments(bytes)) {
