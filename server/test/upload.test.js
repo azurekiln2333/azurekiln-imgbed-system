@@ -120,6 +120,27 @@ async function harness(t, options = {}) {
             }
             assert.deepEqual(await fs.readdir(directory), []);
         },
+        abortUpload: async () => {
+            const outgoing = http.request(`http://127.0.0.1:${server.address().port}/api/upload`, { method: 'POST', headers: {
+                'Content-Type': 'multipart/form-data; boundary=aborted-upload',
+            } });
+            outgoing.on('error', () => {});
+            try {
+                outgoing.write(Buffer.concat([Buffer.from('--aborted-upload\r\nContent-Disposition: form-data; name="image"; filename="part.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'), jpeg, Buffer.alloc(64 * 1024)]));
+                for (let attempt = 0; attempt < 100; attempt += 1) {
+                    const names = await fs.readdir(directory);
+                    if (names.length) {
+                        if (process.platform !== 'win32') assert.equal((await fs.stat(path.join(directory, names[0]))).mode & 0o777, 0o600);
+                        return;
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 5));
+                }
+                assert.fail('partial file was not created');
+            } finally {
+                outgoing.destroy();
+                await new Promise(resolve => outgoing.once('close', resolve));
+            }
+        },
         upload: async (parts = { image: jpeg }, fields = {}, names = {}) => {
             const form = new FormData();
             const entries = Array.isArray(parts) ? parts : Object.entries(parts);
@@ -553,6 +574,15 @@ test('concurrent admission includes queued background storage and releases after
     await h.flush();
     assert.equal((await h.upload()).status, 200);
     await h.clean();
+});
+
+test('aborted multipart streams remove private partial files and free admission slots', async t => {
+    const h = await harness(t);
+    await h.abortUpload();
+    await h.clean();
+    assert.equal(h.db.statements.length, 0);
+    assert.equal((await h.upload()).status, 200);
+    assert.equal((await h.upload()).status, 200);
 });
 
 test('invalid public authority and internal errors never leak details or create orphan image rows', async t => {

@@ -3,7 +3,32 @@ const FTYP = Buffer.from('ftyp');
 const SEARCH_RADIUS = 64 * 1024;
 const MAX_XMP_BYTES = 1024 * 1024;
 const MAX_XMP_SEGMENTS = 256;
-const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+
+function jpegEnd(buffer) {
+    let offset = 2;
+    let entropy = false;
+    while (offset < buffer.length) {
+        if (entropy) {
+            const marker = buffer.indexOf(0xff, offset);
+            if (marker < 0) return null;
+            offset = marker;
+        }
+        if (buffer[offset++] !== 0xff) return null;
+        while (buffer[offset] === 0xff) offset += 1;
+        const marker = buffer[offset++];
+        if (marker === undefined) return null;
+        if (entropy && (marker === 0 || (marker >= 0xd0 && marker <= 0xd7))) continue;
+        if (marker === 0xd9) return offset;
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+        entropy = false;
+        if (offset + 2 > buffer.length) return null;
+        const length = buffer.readUInt16BE(offset);
+        if (length < 2 || length > buffer.length - offset) return null;
+        offset += length;
+        if (marker === 0xda) entropy = true;
+    }
+    return null;
+}
 
 function asBuffer(bytes) {
     if (!(bytes instanceof Uint8Array)) return null;
@@ -103,7 +128,7 @@ function directoryVideo(text, fileLength) {
     return null;
 }
 
-function validVideo(buffer, candidate) {
+function validVideo(buffer, candidate, stillEnd) {
     if (!Number.isSafeInteger(candidate.videoOffset) || !Number.isSafeInteger(candidate.videoLength)
         || candidate.videoOffset < 3 || candidate.videoLength < 16
         || candidate.videoOffset > buffer.length - candidate.videoLength) return null;
@@ -130,8 +155,7 @@ function validVideo(buffer, candidate) {
         if (!matched) return null;
     }
     const stillLength = candidate.source === 'samsung_sef' ? candidate.stillLength : offset;
-    if (!Number.isSafeInteger(stillLength) || stillLength < 3 || stillLength > offset || end <= offset
-        || buffer.lastIndexOf(JPEG_EOI, stillLength - 2) < 2) return null;
+    if (!Number.isSafeInteger(stillLength) || stillLength < stillEnd || stillLength > offset || end <= offset) return null;
     return {
         source: candidate.source,
         videoOffset: offset,
@@ -144,6 +168,8 @@ function validVideo(buffer, candidate) {
 function detectMotionPhoto(bytes) {
     const buffer = asBuffer(bytes);
     if (!buffer || buffer.length < 3 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) return null;
+    const stillEnd = jpegEnd(buffer);
+    if (stillEnd === null) return null;
 
     for (const { text } of xmpSegments(buffer)) {
         const motion = ['GCamera:MotionPhoto', 'Camera:MotionPhoto', 'GCamera:MicroVideo']
@@ -155,7 +181,7 @@ function detectMotionPhoto(bytes) {
             if (length && length < buffer.length) candidate = { videoOffset: buffer.length - length, videoLength: length };
         }
         if (candidate) {
-            const info = validVideo(buffer, { ...candidate, source: 'android_xmp' });
+            const info = validVideo(buffer, { ...candidate, source: 'android_xmp' }, stillEnd);
             if (info) return info;
         }
     }
@@ -174,7 +200,7 @@ function detectMotionPhoto(bytes) {
         && buffer.readUInt32LE(marker - 4) === 'MotionPhoto_Data'.length) {
         stillLength -= 8;
     }
-    return validVideo(buffer, { source: 'samsung_sef', videoOffset, videoLength: end - videoOffset, stillLength });
+    return validVideo(buffer, { source: 'samsung_sef', videoOffset, videoLength: end - videoOffset, stillLength }, stillEnd);
 }
 
 function splitMotionPhoto(bytes) {

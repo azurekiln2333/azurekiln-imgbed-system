@@ -537,11 +537,12 @@ async function saveImageRecord(db, image, warnings) {
     const { key, mount, uploadPath, isPrivate, originalName, originalSize, isLive, processMode, display, userId, existing } = image;
     if (existing) {
         try {
-            await db.query(
+            const [result] = await db.query(
                 `UPDATE image_images SET original_size = GREATEST(COALESCE(original_size, 0), ?),
                  is_live = GREATEST(is_live, ?), process_mode = ?, width = COALESCE(?, width), height = COALESCE(?, height)
                  WHERE image_key = ? AND uploader_id = ? AND status = 1`,
                 [originalSize, isLive ? 1 : 0, processMode, display.width || null, display.height || null, key, userId]);
+            if (result.affectedRows === 0) throw requestError('图片已存在且不能覆盖，请使用其他图片', 409);
             return true;
         } catch (err) {
             if (!isSchemaError(err)) throw err;

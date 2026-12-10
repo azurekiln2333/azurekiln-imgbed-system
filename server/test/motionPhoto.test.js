@@ -161,6 +161,12 @@ test('ftyp hidden inside APP1 before JPEG EOI is never treated as a video traile
     const header = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0, 0]);
     header.writeUInt16BE(xmp.length + 2, 4);
     assert.equal(detectMotionPhoto(Buffer.concat([header, xmp, Buffer.from([0xff, 0xda, 0, 2, 0xff, 0xd9])])), null);
+    // Even an EOI byte pattern inside an APP segment must not qualify as a
+    // completed JPEG; marker-aware validation skips APP payload bytes.
+    const fakePayload = Buffer.concat([Buffer.from('http://ns.adobe.com/xap/1.0/\0GCamera:MicroVideo="1" GCamera:MicroVideoOffset="30"'), Buffer.from([0xff, 0xd9]), video, Buffer.alloc(6)]);
+    const fakeHeader = Buffer.from(header);
+    fakeHeader.writeUInt16BE(fakePayload.length + 2, 4);
+    assert.equal(detectMotionPhoto(Buffer.concat([fakeHeader, fakePayload, Buffer.from([0xff, 0xda, 0, 2, 0xff, 0xd9])])), null);
 });
 
 test('bounded XML parsing handles unclosed items and excessive segments safely', () => {

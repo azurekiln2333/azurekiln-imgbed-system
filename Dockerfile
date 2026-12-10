@@ -53,8 +53,8 @@ USER node
 
 EXPOSE 8080
 # The API listens on 127.0.0.1:4000 and unprivileged nginx fronts it on 8080. Any HTTP
-# response counts as alive; only connection failures fail the check, so an
-# unreachable database still reports a working console.
+# response counts as alive after startup; database failures during initialization
+# fail closed in the API process and the restart policy retries initialization.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["node", "-e", "const ping = u => fetch(u, { signal: AbortSignal.timeout(4000) }).then(() => true).catch(() => false); Promise.all([ping('http://127.0.0.1:4000/'), ping('http://127.0.0.1:8080/')]).then(r => process.exit(r.every(Boolean) ? 0 : 1))"]
 
