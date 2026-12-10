@@ -29,7 +29,7 @@ async function api(page, handler = () => false) {
 }
 
 for (const config of [false, 'false', 'true', null, 'unavailable']) {
-  test(`registration fails closed for config ${config} without blocking login`, async ({ page }) => {
+  test(`registration fails closed for config ${JSON.stringify(config)} without blocking login`, async ({ page }) => {
     let configCalls = 0
     let registerCalls = 0
     await api(page, async (route, path) => {
