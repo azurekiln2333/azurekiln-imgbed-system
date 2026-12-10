@@ -63,12 +63,75 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libheif-examples libheif-plugin-x265
           cd web
-          npx playwright install --with-deps chromium
+          npx --no-install playwright install --with-deps chromium
           node src/lib/media/__tests__/browserSmoke.mjs
+      - name: Verify console security and workflows
+        timeout-minutes: 12
+        run: |
+          cd web
+          npx --no-install playwright install --with-deps msedge
+          npm test -- --workers=2
+
+  container:
+    # Build and exercise hardened runtime changes on branches, not only tags.
+    # No registry login or publishing permissions are available to this job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build runtime without publishing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          load: true
+          push: false
+          tags: imgbed-ci:smoke
+      - name: Verify non-root nginx and healthcheck
+        env:
+          # Fixed CI fixture only, never a production credential.
+          CI_JWT_SECRET: ci-only-0123456789abcdef0123456789abcdef
+        run: |
+          # node remains the runtime uid; tmpfs paths match docker-compose.
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --tmpfs /app/server/uploads:rw,noexec,nosuid,size=180m,uid=1000,gid=1000,mode=0700 \
+            --entrypoint sh imgbed-ci:smoke -ec 'test "$(id -u)" = 1000; nginx -t'
+          # A disposable MySQL instance makes the startup/bootstrap/healthcheck
+          # path real while keeping all passwords isolated to this runner.
+          docker network create imgbed-ci
+          trap 'docker rm -f imgbed-runtime imgbed-db >/dev/null 2>&1 || true; docker network rm imgbed-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name imgbed-db --network imgbed-ci \
+            -e MYSQL_ROOT_PASSWORD=ci-only-root-password \
+            -e MYSQL_DATABASE=imagehost -e MYSQL_USER=imgbed -e MYSQL_PASSWORD=ci-only-db-password mysql:8.4
+          ready=false
+          for i in {1..60}; do
+            if docker exec imgbed-db mysqladmin ping -h 127.0.0.1 -uroot -pci-only-root-password --silent; then ready=true; break; fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker run -d --name imgbed-runtime --network imgbed-ci --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --tmpfs /app/server/uploads:rw,noexec,nosuid,size=180m,uid=1000,gid=1000,mode=0700 \
+            -e JWT_SECRET="$CI_JWT_SECRET" -e PUBLIC_BASE_URL=https://images.example.test \
+            -e DB_HOST=imgbed-db -e DB_NAME=imagehost -e DB_USER=imgbed -e DB_PASSWORD=ci-only-db-password \
+            --health-interval=2s --health-start-period=5s --health-retries=20 imgbed-ci:smoke
+          healthy=false
+          for i in {1..40}; do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' imgbed-runtime)" = healthy ]; then healthy=true; break; fi
+            sleep 2
+          done
+          if [ "$healthy" != true ]; then docker logs imgbed-runtime; exit 1; fi
+          docker exec imgbed-runtime sh -ec 'test "$(id -u)" = 1000; nginx -t'
+          docker exec imgbed-runtime node -e 'Promise.all([fetch("http://127.0.0.1:8080/").then(r => { if (!r.ok || r.headers.get("x-content-type-options") !== "nosniff" || !r.headers.get("content-security-policy")) throw Error("console security headers"); }), fetch("http://127.0.0.1:8080/api/auth/config").then(async r => { const body = await r.json(); if (!r.ok || body.allow_register !== false) throw Error("registration must default closed"); })]).catch(e => { console.error(e.message); process.exit(1); })'
 
   image:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [test, web]
+    needs: [test, web, container]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

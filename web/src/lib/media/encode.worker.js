@@ -15,4 +15,3 @@ self.onmessage = event => {
   if (event.origin && event.origin !== self.location.origin) return
   return handleMessage(event)
 }
-
