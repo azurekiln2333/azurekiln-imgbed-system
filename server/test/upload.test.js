@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const http = require('node:http');
 const express = require('express');
 const { createUploadRouter, createUploadRateLimiter } = require('../routes/upload');
 const { DEFAULT_COMPRESSION_POLICY } = require('../utils/settings');
@@ -127,7 +128,25 @@ async function harness(t, options = {}) {
                 form.append(name, new Blob([buffer], { type: 'application/octet-stream' }), names[name] || `${name}.exe`);
             }
             for (const [name, value] of Object.entries(fields)) form.append(name, typeof value === 'object' ? JSON.stringify(value) : value);
-            const response = await fetch(`http://127.0.0.1:${server.address().port}/api/upload`, { method: 'POST', body: form, headers: options.headers });
+            const endpoint = `http://127.0.0.1:${server.address().port}/api/upload`;
+            if (options.headers) {
+                // fetch/Undici can rewrite Host. Use a raw HTTP request to test
+                // attacker-supplied authority at the actual wire boundary.
+                const request = new Request(endpoint, { method: 'POST', body: form });
+                const bytes = Buffer.from(await request.arrayBuffer());
+                return new Promise((resolve, reject) => {
+                    const outgoing = http.request(endpoint, { method: 'POST', headers: {
+                        'Content-Type': request.headers.get('content-type'), 'Content-Length': bytes.length, ...options.headers,
+                    } }, incoming => {
+                        const chunks = [];
+                        incoming.on('data', chunk => chunks.push(chunk));
+                        incoming.on('end', () => resolve({ status: incoming.statusCode, body: JSON.parse(Buffer.concat(chunks)), headers: new Headers(incoming.headers) }));
+                    });
+                    outgoing.on('error', reject);
+                    outgoing.end(bytes);
+                });
+            }
+            const response = await fetch(endpoint, { method: 'POST', body: form });
             return { status: response.status, body: await response.json(), headers: response.headers };
         },
     };
