@@ -43,7 +43,7 @@ for (const config of [false, 'false', 'true', null, 'unavailable']) {
       if (path === '/api/auth/register') { registerCalls++; await route.fulfill({ status: 403 }); return true }
       if (path === '/api/auth/login') {
         expect(route.request().headers().authorization).toBeUndefined()
-        await route.fulfill({ json: { token: 'new-session', user: { id: 'u1', username: 'tester', role: 'user' } } })
+        await route.fulfill({ json: { token: 'new-session', user: { id: 'u1', username: 'tester', role: 'user', api_token: 'must-not-cache', password_hash: 'must-not-cache' } } })
         return true
       }
       return false
@@ -58,6 +58,7 @@ for (const config of [false, 'false', 'true', null, 'unavailable']) {
     await expect(page.getByRole('heading', { name: '上传中心' })).toBeVisible()
     expect(configCalls).toBe(1)
     expect(registerCalls).toBe(0)
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('user_info')))).toEqual({ id: 'u1', username: 'tester', role: 'user' })
   })
 }
 
