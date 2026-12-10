@@ -79,10 +79,17 @@ function directoryVideo(text, fileLength) {
         const length = integer(xmlValue(entry, 'Item:Length'));
         const rawPadding = xmlValue(entry, 'Item:Padding');
         const padding = rawPadding === null ? 0 : integer(rawPadding);
-        if (length === null || length > fileLength || padding === null || padding > fileLength) return null;
+        if (length === null || length > fileLength || padding === null || padding > fileLength
+            || (items.length > 0 && length <= 0)) return null;
         items.push({ semantic: xmlValue(entry, 'Item:Semantic'), length, padding });
     }
-    if (items.length < 2 || items[0].semantic !== 'Primary') return null;
+    if (items.length < 2 || items[0].semantic !== 'Primary'
+        || items.filter(item => item.semantic === 'MotionPhoto').length !== 1) return null;
+    let secondarySize = 0;
+    for (let i = 1; i < items.length; i += 1) {
+        secondarySize += items[i].length + items[i - 1].padding;
+        if (items[i].semantic === 'Primary' || secondarySize > fileLength - 3) return null;
+    }
     let end = fileLength;
     for (let i = items.length - 1; i > 0; i -= 1) {
         const item = items[i];

@@ -78,6 +78,7 @@ function admitUpload(req, res, next) {
     // encoding/background work the slot stays held until buffers are released.
     const aborted = () => { if (!req.uploadProcessing) req.releaseUpload(); };
     req.once('aborted', aborted);
+    res.once('close', () => { if (!req.complete && !req.uploadProcessing) req.releaseUpload(); });
     next();
 }
 
@@ -227,7 +228,7 @@ function createBoundedStorage(uploadDir, maxRequestSize = MAX_REQUEST_SIZE) {
                 },
             });
             let output;
-            const aborted = () => { file.stream.destroy(new Error('上传已中断')); output?.destroy(); };
+            const aborted = () => { output?.destroy(); };
             req.once('aborted', aborted);
             fs.mkdir(uploadDir, { recursive: true, mode: 0o700 }).then(() => {
                 if (req.aborted) throw new Error('上传已中断');
@@ -266,8 +267,16 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
             req.releaseUpload();
             return res.status(413).json({ error: '单次上传请求不能超过 160MB' });
         }
-        req.setTimeout(120000, () => req.destroy());
+        const expireUpload = () => req.destroy();
+        req.setTimeout(120000, expireUpload);
+        const deadline = setTimeout(expireUpload, 120000);
+        const clearDeadline = () => clearTimeout(deadline);
+        req.once('aborted', clearDeadline);
         multipart(req, res, err => {
+            clearDeadline();
+            req.removeListener('aborted', clearDeadline);
+            req.setTimeout(0);
+            req.removeListener('timeout', expireUpload);
             if (err) {
                 return cleanupFiles(req).then(() => {
                     const message = err.code === 'LIMIT_FILE_SIZE' ? '文件不能超过 50MB'

@@ -76,6 +76,7 @@ test('all upstream operations disable redirects and bound time/response sizes', 
         assert.equal(options.maxRedirects, 0);
         assert.ok(options.timeout > 0 && options.timeout <= 60000);
         assert.equal(options.maxContentLength, 2 * 1024 * 1024);
+        assert.ok(options.signal instanceof AbortSignal);
     }
     assert.equal(requests[0].options.maxBodyLength, 160 * 1024 * 1024);
 });

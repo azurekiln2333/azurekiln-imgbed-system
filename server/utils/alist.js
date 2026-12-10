@@ -30,7 +30,7 @@ async function login(apiUrl, username, password) {
     const cached = tokenCache.get(cacheKey);
     if (cached && cached.expiresAt > now + 5 * 60 * 1000) return cached.token;
     try {
-        const response = await axios.post(`${safeApiUrl}/api/auth/login`, { username, password }, { ...HTTP_OPTIONS });
+        const response = await axios.post(`${safeApiUrl}/api/auth/login`, { username, password }, { ...HTTP_OPTIONS, signal: AbortSignal.timeout(15000) });
         const token = response.data?.data?.token;
         if (succeeded(response) && typeof token === 'string' && token.length > 0 && token.length <= 8192 && !/[\r\n]/.test(token)) {
             if (tokenCache.size >= MAX_TOKEN_CACHE) tokenCache.delete(tokenCache.keys().next().value);
@@ -59,7 +59,7 @@ async function getToken(provider = {}, defaultConfig = {}) {
 async function uploadFile(apiUrl, token, remotePath, fileStream) {
     const safeApiUrl = assertHttpUrl(apiUrl);
     const response = await axios.put(`${safeApiUrl}/api/fs/put`, fileStream, {
-        ...HTTP_OPTIONS, timeout: 60000, maxBodyLength: 160 * 1024 * 1024,
+        ...HTTP_OPTIONS, timeout: 60000, signal: AbortSignal.timeout(60000), maxBodyLength: 160 * 1024 * 1024,
         headers: { Authorization: token, 'File-Path': encodeURIComponent(remotePath), 'Content-Type': 'application/octet-stream' },
     });
     if (!succeeded(response)) throw new Error('AList 上传失败');
@@ -70,7 +70,7 @@ async function getFileInfo(apiUrl, token, remotePath, refresh = true) {
     const safeApiUrl = assertHttpUrl(apiUrl);
     try {
         const response = await axios.post(`${safeApiUrl}/api/fs/get`, { path: remotePath, refresh }, {
-            ...HTTP_OPTIONS, headers: { Authorization: token, 'Content-Type': 'application/json' },
+            ...HTTP_OPTIONS, signal: AbortSignal.timeout(15000), headers: { Authorization: token, 'Content-Type': 'application/json' },
         });
         if (!succeeded(response)) return null;
         return response.data.data;
@@ -85,7 +85,7 @@ async function getFileList(apiUrl, token, dirPath, refresh = true) {
     try {
         const response = await axios.post(`${safeApiUrl}/api/fs/list`, {
             path: dirPath, page: 1, per_page: 100, password: '', refresh,
-        }, { ...HTTP_OPTIONS, headers: { Authorization: token, 'Content-Type': 'application/json' } });
+        }, { ...HTTP_OPTIONS, signal: AbortSignal.timeout(15000), headers: { Authorization: token, 'Content-Type': 'application/json' } });
         if (!succeeded(response)) return null;
         return response.data.data;
     } catch {
