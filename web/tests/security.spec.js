@@ -1,5 +1,9 @@
 import { test, expect } from '@playwright/test'
 import { readFileSync, readdirSync } from 'node:fs'
+import { createRequire } from 'node:module'
+
+// Reuse Playwright's already installed YAML parser; no new dependency.
+const { yaml } = createRequire(import.meta.url)('playwright-core/lib/utilsBundle')
 
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Kp6cAAAAASUVORK5CYII=', 'base64')
 const mount = { mount_key: 'main', mount_name: '主存储', provider_name: 'AList', status: 1, is_backup: 0 }
@@ -227,6 +231,73 @@ test('non-admin storage settings are read-only', async ({ page }) => {
   await expect(page.getByRole('button', { name: '保存挂载点' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '删除此挂载点' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '+ 新建', exact: true })).toHaveCount(0)
+})
+
+test('settings normalizes database string status before strict admin writes', async ({ page }) => {
+  await seedSession(page)
+  const writes = []
+  await api(page, async (route, path) => {
+    if (!['/api/providers', '/api/mounts', '/api/providers/1', '/api/mounts/2'].includes(path)) return false
+    if (route.request().method() === 'PUT') {
+      writes.push({ path, body: route.request().postDataJSON() })
+      await route.fulfill({ json: { success: true } })
+    } else if (path === '/api/providers') {
+      await route.fulfill({ json: { data: [{ id: 1, provider_name: 'Storage', provider_key: 'p1', api_host: 'https://storage.example', status: '0' }] } })
+    } else {
+      await route.fulfill({ json: { data: [{ id: 2, provider_id: 1, provider_name: 'Storage', mount_key: 'main', mount_name: 'Archive', mount_path: '/images', is_backup: '0', is_public: '1', status: '0' }] } })
+    }
+    return true
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: /Storage.*p1/ }).click()
+  await page.getByRole('button', { name: '保存节点', exact: true }).click()
+  await expect.poll(() => writes.length).toBe(1)
+  expect(writes[0].body.status).toBe(0)
+  expect(writes[0].body).not.toHaveProperty('api_token')
+  expect(writes[0].body).not.toHaveProperty('alist_password')
+  await page.getByRole('tab', { name: '挂载点' }).click()
+  await page.getByRole('button', { name: /Archive.*公共/ }).click()
+  await page.getByRole('button', { name: '保存挂载点', exact: true }).click()
+  await expect.poll(() => writes.length).toBe(2)
+  expect(writes[1].body.status).toBe(0)
+})
+
+test('OpenAPI parses, resolves local refs and preserves security endpoint contracts', () => {
+  const text = readFileSync(new URL('../../docs/openapi.yaml', import.meta.url), 'utf8')
+  const document = yaml.parseDocument(text, { uniqueKeys: true })
+  expect(document.errors.map(error => error.message)).toEqual([])
+  const api = document.toJSON()
+  expect(api.openapi).toBe('3.1.0')
+  const visit = value => {
+    if (!value || typeof value !== 'object') return
+    if (value.$ref) {
+      expect(value.$ref).toMatch(/^#\//)
+      const resolved = value.$ref.slice(2).split('/').reduce((current, part) => current?.[part.replace(/~1/g, '/').replace(/~0/g, '~')], api)
+      expect(resolved, value.$ref).toBeDefined()
+    }
+    for (const item of Object.values(value)) visit(item)
+  }
+  visit(api)
+  const templates = Object.keys(api.paths).map(path => path.replace(/\{[^}]+\}/g, '{}'))
+  expect(new Set(templates).size).toBe(templates.length)
+  expect(api.paths['/auth/config'].get.security).toEqual([])
+  expect(api.paths['/auth/register'].post.responses['403'].$ref).toContain('RegistrationClosed')
+  for (const code of ['409', '413', '429', '503']) expect(api.paths['/upload'].post.responses[code]).toBeDefined()
+  expect(api.paths['/images/{image_key}/backup'].post).toBeDefined()
+  expect(api.paths['/images/{image_key}/backups'].post).toBeUndefined()
+  expect(api.components.schemas.Error.properties.detail).toBeUndefined()
+  expect(api.paths['/upload'].post.requestBody.content['multipart/form-data'].encoding.live_video.contentType).toBe('video/mp4, video/quicktime')
+  for (const path of Object.values(api.paths)) {
+    for (const method of ['get', 'post', 'put', 'patch', 'delete']) {
+      const operation = path[method]
+      if (!operation) continue
+      for (const requirement of operation.security || []) {
+        // HTTP bearer schemes must not pretend to be OAuth2 scope schemes.
+        expect(requirement.bearerAuth).toEqual([])
+      }
+    }
+  }
 })
 
 test('database initialization and migrations do not seed credentials or dump provider secrets', () => {

@@ -5,6 +5,11 @@ info:
   description: |
     面向 PicGo、ShareX、桌面客户端、脚本和其他第三方客户端的图片 API。
     API token 通过 Authorization: Bearer <token> 传递；公开图片读取接口不需要令牌。
+    is_private 仅选择存储目录，展示图/存档/Live 链接均公开；不要上传敏感内容。
+    注册默认关闭；JWT 每次请求检查当前账号状态/角色。详见 docs/security.md。
+    429 使用 Retry-After 秒数；503 upload_busy 使用 Retry-After: 5；多实例需额外边缘限流。
+    所有 Node API/公开媒体请求先受每 IP 300 次/分钟的总预算限制（429 rate_limited），包括公开配置/图片及无效认证。
+    HTTP bearerAuth 的 security 数组为空是 OpenAPI 规范要求；独立的 upload/read/write token 作用域由各接口描述及服务端强制执行。
 servers:
   - url: https://img.example.com/api
     description: 将 img.example.com 替换为部署域名
@@ -17,10 +22,29 @@ tags:
   - name: Settings
   - name: Mounts
 paths:
+  /auth/config:
+    get:
+      tags: [Auth]
+      summary: 获取公开注册开关
+      description: 无需认证；只返回 allow_register。仅 ALLOW_REGISTER=true 时为 true，读取失败时客户端默认隐藏注册、保留登录。
+      security: []
+      responses:
+        '200':
+          description: 公开配置（Cache-Control 为 no-store）
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [allow_register]
+                properties:
+                  allow_register: { type: boolean, default: false }
+        '500': { $ref: '#/components/responses/ServerError' }
   /auth/login:
     post:
       tags: [Auth]
       summary: 登录并获取 JWT
+      description: 每 IP 30 次/15 分钟且每 IP+规范化用户名 10 次/15 分钟，失败也计数。错误凭据/禁用用户统一 401；无 Cookie 认证。
       security: []
       requestBody:
         required: true
@@ -37,10 +61,13 @@ paths:
                 $ref: '#/components/schemas/LoginResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
   /auth/register:
     post:
       tags: [Auth]
-      summary: 注册并获取 JWT
+      summary: 公开注册普通用户并获取 JWT
+      description: 默认关闭（403 registration_closed）；仅 ALLOW_REGISTER=true 开放。每 IP 5 次/小时，注册永远不会创建管理员，忽略权限提升字段。
       security: []
       requestBody:
         required: true
@@ -56,16 +83,22 @@ paths:
               schema:
                 $ref: '#/components/schemas/LoginResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/RegistrationClosed' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
   /upload:
     post:
       tags: [Upload]
       summary: 上传图片及可选变体
       description: |
         需要 upload 作用域。image 必填；thumb/original/live_video/meta 是可选的客户端压缩字段。
-        每个图片或视频字段最大 50 MiB，thumb 最大 2 MiB；反向代理总请求通常限制为 160 MiB。
-        服务端总会重新识别实际字节并计算 image_key，不信任客户端文件名、MIME 或 hash。
+        每个图片或视频字段最大 50 MiB，thumb 最大 2 MiB；总请求不超过 160 MiB，meta/文本字段 16 KiB。
+        最多四个文件/八个文本字段/十二个部分，不接受未知/嵌套字段或同名多文件。
+        每用户 60 次/分钟、每 IP 120 次/分钟（可按部署调整）；后台处理计入全局 4 / 每用户 2 的活跃上限。
+        服务端重新识别字节并计算 image_key，不信任客户端文件名、MIME 或 hash；魔数识别不代表安全内容。
+        其他用户、删除记录、不同挂载点/目录或共享变体摘要冲突返回通用 409 image_conflict，无覆盖副作用。
       security:
-        - bearerAuth: [upload]
+        - bearerAuth: []
       requestBody:
         required: true
         content:
@@ -76,7 +109,7 @@ paths:
               image: { contentType: image/* }
               thumb: { contentType: image/webp }
               original: { contentType: image/* }
-              live_video: { contentType: video/mp4, video/quicktime }
+              live_video: { contentType: 'video/mp4, video/quicktime' }
       responses:
         '200':
           description: 已接收上传，AList/备份可能在后台继续
@@ -87,16 +120,18 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/InsufficientScope' }
+        '409': { $ref: '#/components/responses/ImageConflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/UploadRateLimited' }
         '500': { $ref: '#/components/responses/ServerError' }
+        '503': { $ref: '#/components/responses/UploadBusy' }
   /mounts:
     get:
       tags: [Mounts]
       summary: 获取当前账号可见挂载点
       description: 需要 upload 或 read 作用域。返回值不会包含存储凭据。
       security:
-        - bearerAuth: [upload]
-        - bearerAuth: [read]
+        - bearerAuth: []
       responses:
         '200':
           description: 挂载点列表
@@ -117,8 +152,7 @@ paths:
       summary: 读取全局压缩策略
       description: 需要 upload 或 read 作用域。API token 只能读取，不能通过 PUT 修改。
       security:
-        - bearerAuth: [upload]
-        - bearerAuth: [read]
+        - bearerAuth: []
       responses:
         '200':
           description: 压缩策略
@@ -131,20 +165,151 @@ paths:
                   data: { $ref: '#/components/schemas/CompressionPolicy' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/InsufficientScope' }
+    put:
+      tags: [Settings]
+      summary: 管理员登录会话修改压缩策略
+      description: 仅管理员 JWT；API token 一律 403 token_not_allowed。允许部分字段，和当前/默认策略合并后严格验证。缺少迁移时返回 503，不会假装保存成功。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: CompressionPolicy 的部分或完整对象；布尔值/枚举/数值类型须与完整策略一致，未知 key 被丢弃。
+      responses:
+        '200':
+          description: 保存成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: { type: boolean, const: true }
+                  data: { $ref: '#/components/schemas/CompressionPolicy' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '500': { $ref: '#/components/responses/ServerError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /tokens:
+    get:
+      tags: [Auth]
+      summary: 登录会话列出本人的 API 令牌（无明文）
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 最多 1000 条令牌元数据；旧库无 scopes 时按兼容全权限返回
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ApiToken' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+    post:
+      tags: [Auth]
+      summary: 登录会话创建最小作用域 API 令牌
+      description: 默认仅 upload；每用户 30 次/小时。明文仅本次响应返回，数据库只存 SHA-256 哈希；API token 不能管理令牌。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 50 }
+                scopes: { $ref: '#/components/schemas/TokenScopes' }
+      responses:
+        '200':
+          description: 创建成功；立即安全保存 token，不要记录响应
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, token, data]
+                properties:
+                  success: { type: boolean, const: true }
+                  token: { type: string }
+                  data: { $ref: '#/components/schemas/ApiToken' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /tokens/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, minimum: 1, maximum: 4294967295 }
+    put:
+      tags: [Auth]
+      summary: 登录会话修改本人的令牌状态或权限
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              anyOf:
+                - { required: [status] }
+                - { required: [scopes] }
+              properties:
+                status: { type: integer, enum: [0, 1] }
+                scopes: { $ref: '#/components/schemas/TokenScopes' }
+      responses:
+        '200':
+          description: 更新成功；下一次调用生效
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [Auth]
+      summary: 登录会话删除本人的 API 令牌
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuccessResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /images:
     get:
       tags: [Images]
       summary: 分页列出图片
       description: 需要 read。普通用户和 API token 只看到 uploader_id 属于自己的记录；管理员 JWT 会话可看全站。
       security:
-        - bearerAuth: [read]
+        - bearerAuth: []
       parameters:
         - { $ref: '#/components/parameters/Page' }
         - { $ref: '#/components/parameters/Limit' }
         - name: q
           in: query
           description: 按 image_key 或原文件名搜索
-          schema: { type: string }
+          schema: { type: string, maxLength: 255 }
         - name: mine
           in: query
           description: 管理员 JWT 可用 1 限制为本人记录
@@ -158,14 +323,19 @@ paths:
                 $ref: '#/components/schemas/ImageListResponse'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/InsufficientScope' }
-  /images/{image_key}:
+  /images/{idOrKey}:
     parameters:
-      - $ref: '#/components/parameters/ImageKey'
+      - name: idOrKey
+        in: path
+        required: true
+        description: PATCH 使用 image_key，DELETE 使用图片记录数值 ID（不是 image_key）。同一路径模板按方法解释参数。
+        schema: { type: string }
     patch:
       tags: [Images]
       summary: 修改本人图片描述
+      description: 需要 write 作用域或 JWT；管理员 JWT 可管理全站图片。
       security:
-        - bearerAuth: [write]
+        - bearerAuth: []
       requestBody:
         required: true
         content:
@@ -183,19 +353,12 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/InsufficientScope' }
         '404': { $ref: '#/components/responses/NotFound' }
-  /images/{id}:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        description: 图片记录数值 ID
-        schema: { type: integer, format: int64 }
     delete:
       tags: [Images]
       summary: 删除本人图片（软删除）
-      description: 按图片记录 ID 删除；非本人图片按不存在处理。
+      description: 需要 write 作用域或 JWT；按图片记录 ID 删除，非本人图片按不存在处理（管理员 JWT 除外）。
       security:
-        - bearerAuth: [write]
+        - bearerAuth: []
       responses:
         '200':
           description: 删除成功
@@ -209,8 +372,9 @@ paths:
     get:
       tags: [Images]
       summary: 查询本人图片的备份状态
+      description: 需要 read 作用域或 JWT；管理员 JWT 可管理全站图片。
       security:
-        - bearerAuth: [read]
+        - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/ImageKey'
       responses:
@@ -228,12 +392,15 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/InsufficientScope' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /images/{image_key}/backup:
+    parameters:
+      - $ref: '#/components/parameters/ImageKey'
     post:
       tags: [Images]
       summary: 手动备份本人图片的全部对象
-      description: 展示对象及 thumb/archive/live 变体都会传到配置的备份挂载点。
+      description: 需要 write 作用域或 JWT。展示对象及 thumb/archive/live 变体均复制到备份挂载点。每用户 5 次/15 分钟，超限返回 429 rate_limited；全局最多 2 个/每用户 1 个活跃备份，繁忙返回 503。
       security:
-        - bearerAuth: [write]
+        - bearerAuth: []
       responses:
         '200':
           description: 备份结果
@@ -251,13 +418,16 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/InsufficientScope' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /stats:
     get:
       tags: [Images]
       summary: 查询当前账号统计
       description: 需要 read；普通用户和 token 的图片计数与大小只包含本人图片。
       security:
-        - bearerAuth: [read]
+        - bearerAuth: []
       responses:
         '200':
           description: 统计结果
@@ -269,7 +439,8 @@ paths:
   /direct/{image_key}:
     get:
       tags: [Public media]
-      summary: 获取图片公开直链 JSON
+      summary: 获取图片上游直链 JSON（非稳定外链）
+      description: 仅限有效 DB 图片记录，已删除/未知 key 无存储回退。返回验证后的上游下载/短期签名 URL，可能暴露上游地址；不要记录签名 URL，优先使用本服务 /img/ 稳定链接。
       security: []
       parameters:
         - $ref: '#/components/parameters/ImageKey'
@@ -291,6 +462,7 @@ paths:
     get:
       tags: [Public media]
       summary: 获取图片或变体二进制内容
+      description: 仅限有效 DB 记录，未知/删除 key 返回 404。Content-Type 来自存储白名单，nosniff + 隔离 CSP，SVG/存档按附件；所有目录的图片/变体链接均公开。
       security: []
       parameters:
         - $ref: '#/components/parameters/ImageKey'
@@ -310,7 +482,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: API token or JWT
-      description: Authorization: Bearer <token>
+      description: 'Authorization: Bearer <token>'
   parameters:
     ImageKey:
       name: image_key
@@ -325,14 +497,14 @@ components:
     Page:
       name: page
       in: query
-      schema: { type: integer, minimum: 1, default: 1 }
+      schema: { type: integer, minimum: 1, maximum: 1000000, default: 1 }
     Limit:
       name: limit
       in: query
       schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
   responses:
     BadRequest:
-      description: 请求参数或上传内容无效
+      description: 请求参数/上传内容无效；兼容单文件超限也可能为 400（网关/总请求超限通常为 413）
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     Unauthorized:
       description: Bearer 缺失或无效
@@ -346,17 +518,82 @@ components:
     PayloadTooLarge:
       description: 文件或请求超过大小限制
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    RegistrationClosed:
+      description: 默认关闭公开注册（registration_closed）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: 公开注册已关闭，请联系管理员, code: registration_closed }
+    RateLimited:
+      description: 登录/注册/令牌创建/手动备份的尝试预算耗尽（rate_limited），遵守 Retry-After 后退避重试
+      headers:
+        Retry-After:
+          description: 距离可重试的秒数
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: 请求过于频繁，请稍后重试, code: rate_limited }
+    UploadRateLimited:
+      description: 用户/IP 上传尝试预算耗尽（upload_rate_limited）
+      headers:
+        Retry-After:
+          description: 距离可重试的秒数
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: 上传请求过于频繁，请稍后再试, code: upload_rate_limited }
+    ImageConflict:
+      description: 图片 key/共享变体摘要与不可覆盖记录冲突，无所有权泄露/覆盖副作用
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: 图片已存在且不能覆盖，请使用其他图片, code: image_conflict }
+    UploadBusy:
+      description: 活跃上传（包括后台存储）已达全局/用户上限（upload_busy）
+      headers:
+        Retry-After:
+          description: 稍后重试的秒数
+          schema: { type: integer, const: 5 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: 上传处理繁忙，请稍后重试, code: upload_busy }
+    ServiceUnavailable:
+      description: 认证/配置服务暂不可用、备份并发繁忙，或数据库需迁移（令牌 scopes 写入缺失为 migration_required）
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     ServerError:
-      description: 服务端错误
+      description: 服务端错误（不暴露 detail/堆栈/上游秘密）
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
   schemas:
+    TokenScopes:
+      type: array
+      minItems: 1
+      maxItems: 3
+      uniqueItems: true
+      default: [upload]
+      items: { type: string, enum: [upload, read, write] }
+    ApiToken:
+      type: object
+      required: [id, name, token_prefix, status, scopes]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        token_prefix: { type: string, description: 非完整令牌，仅展示前缀 }
+        status: { type: integer, enum: [0, 1] }
+        scopes: { $ref: '#/components/schemas/TokenScopes' }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: [string, 'null'], format: date-time }
     Error:
       type: object
       required: [error]
       properties:
         error: { type: string }
-        code: { type: string, examples: [insufficient_scope, token_not_allowed, migration_required] }
-        detail: { type: string }
+        code:
+          type: string
+          description: 可选机器可读码；部分路由只返回 error，内部 detail/堆栈不对外暴露。
+          examples: [insufficient_scope, token_not_allowed, admin_required, registration_closed, rate_limited, upload_rate_limited, upload_busy, image_conflict, last_admin, migration_required]
     SuccessResponse:
       type: object
       required: [success]
@@ -369,7 +606,19 @@ components:
         username: { type: string }
         password: { type: string, format: password }
     RegisterRequest:
-      $ref: '#/components/schemas/LoginRequest'
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 20
+          description: Unicode 字母/数字、点、下划线或连字符
+        password:
+          type: string
+          format: password
+          minLength: 12
+          description: 至少 12 个字符，最多 72 个 UTF-8 字节，无 NUL（字节上限须独立校验）
     LoginResponse:
       type: object
       required: [token, user]
@@ -404,9 +653,13 @@ components:
           description: 可选 MP4/MOV 动态视频，最多 50 MiB
         meta:
           type: string
-          description: JSON 字符串；client_processed=true 表示展示图已由客户端处理
-        mount_key: { type: string }
-        is_private: { type: string, enum: ['0', '1'], default: '0' }
+          description: 最大 16 KiB 的 JSON 对象字符串；布尔值须严格 boolean，original_size 为 0–52428800 安全整数，width/height 为 null 或 uint32 安全整数，warnings 最多 32 项（每项 1–100 个小写字母/数字/下划线）；client_processed=true 表示客户端已处理。
+        mount_key: { type: string, pattern: '^[A-Za-z0-9_-]{1,32}$' }
+        is_private:
+          type: string
+          enum: ['0', '1']
+          default: '0'
+          description: 仅选择用户/公共目录，所有展示/存档/Live 链接均公开，并不提供访问认证。
     Links:
       type: object
       required: [url, thumb, archive, live, markdown, html, bbcode]
@@ -460,7 +713,7 @@ components:
         uploader: { type: [string, 'null'] }
         original_size: { type: [integer, 'null'], format: int64 }
         is_live: { type: integer, enum: [0, 1] }
-        process_mode: { type: [string, 'null'], enum: [client, server, none] }
+        process_mode: { type: [string, 'null'], enum: [client, server, none, null] }
         width: { type: [integer, 'null'] }
         height: { type: [integer, 'null'] }
         variants:
@@ -536,7 +789,11 @@ components:
             format: { type: string, enum: [avif, webp] }
             quality: { type: integer, minimum: 1, maximum: 100 }
             effort: { type: integer, minimum: 0, maximum: 9 }
-            max_edge: { type: integer, minimum: 0, maximum: 16384 }
+            max_edge:
+              type: integer
+              anyOf:
+                - { const: 0 }
+                - { minimum: 320, maximum: 16384 }
         fallback_format: { type: string, enum: [webp] }
         thumb:
           type: object

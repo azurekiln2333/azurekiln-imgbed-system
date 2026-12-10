@@ -50,7 +50,7 @@ async function saveProvider() {
     const payload = {
       provider_name: providerForm.provider_name.trim(), api_host: providerForm.api_host.trim(),
       alist_username: providerForm.alist_username.trim(),
-      status: selectedProvider.value?.status ?? 1
+      status: Number(selectedProvider.value?.status ?? 1)
     }
     if (!selectedProvider.value || providerForm.api_token) payload.api_token = providerForm.api_token
     if (!selectedProvider.value || providerForm.alist_password) payload.alist_password = providerForm.alist_password
@@ -97,7 +97,7 @@ async function saveMount() {
       provider_id: Number(mountForm.provider_id), mount_name: mountForm.mount_name.trim(),
       mount_path: mountForm.mount_path.trim() || '/', is_backup: mountForm.is_backup,
       backup_for: mountForm.is_backup ? mountForm.backup_for : null, is_public: mountForm.is_public,
-      status: selectedMount.value?.status ?? 1
+      status: Number(selectedMount.value?.status ?? 1)
     }
     await request(selectedMount.value ? `/mounts/${selectedMount.value.id}` : '/mounts', { method: selectedMount.value ? 'PUT' : 'POST', body: payload })
     resetMount()

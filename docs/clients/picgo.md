@@ -44,9 +44,13 @@ picgo install web-uploader
 - 令牌只授予 `upload`；PicGo 不需要 `read` 或 `write`。
 - 令牌创建成功后明文只返回一次。泄露时在控制台停用/删除旧令牌并新建一个。
 - `403 insufficient_scope`：确认令牌有 `upload` 作用域。
+- `429 upload_rate_limited` / `rate_limited`：遵守响应 `Retry-After` 秒数后退避重试，不要并发重发。
+- `503 upload_busy`：正在处理的上传/后台存储已满，至少等待 `Retry-After` 后重试。
+- `409 image_conflict`：相同内容 key 已被其他用户/路径、已删除记录或共享变体摘要占用，服务器不会覆盖；不要改变文件名绕过冲突。
 - `401`：检查 `Bearer` 前缀、域名和令牌是否完整，注意不要带多余引号。
 - `400`：确认字段名为 `image`，且选择的是受支持的图片文件。
-- 如果返回的链接是相对路径，请更新服务端并设置 `PUBLIC_BASE_URL=https://your-domain.example`，然后确认反向代理转发 `Host` 和 `X-Forwarded-Proto`。
+- 固定 `PUBLIC_BASE_URL=https://your-domain.example` 让链接指向正确公开域名；未设置时必须配置精确的 `PUBLIC_HOSTS` 白名单，不能信任任意请求 Host。
+- `is_private=1` 只选择用户目录，图片/原图存档/Live 视频链接仍公开；请勿上传敏感内容。
 
 ## uPic / Flameshot
 
