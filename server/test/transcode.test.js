@@ -153,6 +153,9 @@ test('archive JPEG uses lossless cjxl defaults; PNG/GIF explicitly use distance 
                 assert.equal(options.timeout, 60000);
                 assert.equal(options.killSignal, 'SIGKILL');
                 assert.equal(options.shell, false);
+                for (const key of Object.keys(options.env)) assert.ok(['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TMPDIR', 'TMP', 'TEMP'].includes(key));
+                assert.equal(options.env.JWT_SECRET, undefined);
+                assert.equal(options.env.DB_PASSWORD, undefined);
                 if (process.platform !== 'win32') {
                     assert.equal((await fs.stat(directory)).mode & 0o777, 0o700);
                     assert.equal((await fs.stat(args[0])).mode & 0o777, 0o600);

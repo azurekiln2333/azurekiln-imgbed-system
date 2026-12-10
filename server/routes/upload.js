@@ -525,7 +525,12 @@ async function getBackupMountsForMount(db, mountKey, userId) {
 }
 
 async function existingUpload(db, key, mount, uploadPath, userId) {
-    const [rows] = await db.query('SELECT id, mount_key, upload_path, uploader_id, status FROM image_images WHERE image_key = ? LIMIT 1', [key]);
+    const hash = key.slice(0, 32);
+    // The historical contract uses MD5(display) for both display and variant
+    // names. Treat a cross-extension digest collision as a conflict too, since
+    // `${hash}.thumb.webp`/archives/live objects would otherwise share paths.
+    const [rows] = await db.query('SELECT id, image_key, mount_key, upload_path, uploader_id, status FROM image_images WHERE image_key = ? OR image_key LIKE ? LIMIT 2', [key, `${hash}.%`]);
+    if (rows.some(row => row.image_key && row.image_key !== key)) throw requestError('图片已存在且不能覆盖，请使用其他图片', 409);
     const row = rows[0];
     if (row && (row.uploader_id !== userId || Number(row.status) !== 1 || row.mount_key !== mount.mount_key || row.upload_path !== uploadPath)) {
         throw requestError('图片已存在且不能覆盖，请使用其他图片', 409);

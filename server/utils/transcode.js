@@ -13,6 +13,14 @@ let queuedTranscodes = 0;
 let archiveQueue = Promise.resolve();
 let queuedArchives = 0;
 
+function encoderEnvironment() {
+    const env = {};
+    for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TMPDIR', 'TMP', 'TEMP']) {
+        if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+    return env;
+}
+
 async function sharpOperation(pipeline, operation, timeoutMs = SHARP_TIMEOUT_MS) {
     // libvips stops processing too; Promise.race alone leaves native work alive.
     pipeline.timeout?.({ seconds: Math.max(1, Math.ceil(timeoutMs / 1000)) });
@@ -36,7 +44,7 @@ function isolatedSharp(buffer, sniffed, policy, metadataOnly = false) {
         // the process and we wait for exit before releasing the encoder queue.
         const child = fork(__filename, ['--sharp-worker'], {
             serialization: 'advanced', stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-            execArgv: ['--max-old-space-size=256'],
+            execArgv: ['--max-old-space-size=256'], env: encoderEnvironment(),
         });
         let result;
         let failure;
@@ -176,7 +184,7 @@ async function archive(buffer, sniffed, { runCjxl = execFileAsync }, fallback) {
         await fs.writeFile(input, buffer, { mode: 0o600, flag: 'wx' });
         const args = [input, output, '--num_threads=1'];
         if (sniffed.format !== 'jpeg') args.push('-d', '0');
-        await runCjxl('cjxl', args, { timeout: 60000, killSignal: 'SIGKILL', shell: false, maxBuffer: 64 * 1024, windowsHide: true });
+        await runCjxl('cjxl', args, { timeout: 60000, killSignal: 'SIGKILL', shell: false, maxBuffer: 64 * 1024, windowsHide: true, env: encoderEnvironment() });
         const stat = await fs.lstat(output);
         if (!stat.isFile() || stat.size > MAX_OUTPUT_SIZE || stat.size < 2) throw new Error('存档大小无效');
         const archive = await fs.readFile(output);

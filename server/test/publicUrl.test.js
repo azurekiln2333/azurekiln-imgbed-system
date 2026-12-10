@@ -60,6 +60,7 @@ test('image links encode the key and always provide a fallback thumbnail', () =>
     assert.equal(links.markdown, `![相片 #1/2?.jpg](${url})`);
     assert.equal(links.html, `<img src="${url}" alt="相片 #1/2?.jpg">`);
     assert.equal(links.bbcode, `[img]${url}[/img]`);
+    assert.equal(buildImageLinks('https://img.example.com', 'a)\'!*.jpg').url, 'https://img.example.com/img/a%29%27%21%2A.jpg');
 });
 
 test('only present archive/live variants produce links and ordinary names stay unchanged', () => {

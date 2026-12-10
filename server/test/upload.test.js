@@ -466,6 +466,7 @@ test('authentication runs before disk upload and existing keys never cross mount
 test('other owners, deleted images and insert races never mutate metadata, variants or backup work', async t => {
     const key = `${md5(avif)}.avif`;
     for (const row of [
+        { image_key: `${md5(avif)}.jpg`, uploader_id: 'u1', status: 1 },
         { uploader_id: 'u2', status: 1 }, { uploader_id: 'u1', status: 0 },
         { uploader_id: 'u2', status: 0 }, { uploader_id: null, status: 1 },
     ]) {
