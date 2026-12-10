@@ -1,5 +1,6 @@
 const { Router } = require('express');
 const { getCompressionPolicy, validateCompressionPolicy, saveCompressionPolicy } = require('../utils/settings');
+const { safeLog } = require('../middleware/security');
 const { requireScope, denyToken, isAdminSession } = require('../middleware/scope');
 
 function createSettingsRouter(db, authMiddleware) {
@@ -9,7 +10,7 @@ function createSettingsRouter(db, authMiddleware) {
         try {
             res.json({ data: await getCompressionPolicy(db) });
         } catch (err) {
-            console.error('[Settings] 查询压缩策略失败:', err.message);
+            safeLog('[Settings] 查询压缩策略失败', err);
             res.status(500).json({ error: '查询压缩策略失败' });
         }
     });
@@ -27,7 +28,7 @@ function createSettingsRouter(db, authMiddleware) {
             const value = await saveCompressionPolicy(db, result.value, req.user.id);
             res.json({ success: true, data: value });
         } catch (err) {
-            console.error('[Settings] 保存压缩策略失败:', err.message);
+            safeLog('[Settings] 保存压缩策略失败', err);
             if (err.code === 'ER_NO_SUCH_TABLE' || err.code === 'ER_BAD_FIELD_ERROR') {
                 return res.status(503).json({ error: '压缩策略表尚未升级，请先执行数据库迁移' });
             }

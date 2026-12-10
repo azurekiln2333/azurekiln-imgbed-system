@@ -22,4 +22,9 @@ function isAdminSession(req) {
     return req.authType === 'jwt' && req.user?.role === 'admin';
 }
 
-module.exports = { requireScope, denyToken, isAdminSession };
+function requireAdmin(req, res, next) {
+    if (!isAdminSession(req)) return res.status(403).json({ error: '仅管理员登录会话可调用此接口', code: 'admin_required' });
+    return next();
+}
+
+module.exports = { requireScope, denyToken, isAdminSession, requireAdmin };

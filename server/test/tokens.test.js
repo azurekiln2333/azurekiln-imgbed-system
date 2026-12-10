@@ -27,6 +27,7 @@ function createDb({ tokens = [], users = [{ id: 'uid_1', username: 'alice', role
     let autoId = Math.max(0, ...tokens.map(row => Number(row.id)));
     db.query = async (sql, params = []) => {
         db.statements.push({ sql, params });
+        if (/SELECT id, username, role, status FROM users WHERE id/.test(sql)) return [db.users.filter(user => user.id === params[0])];
         if (db.fail) { const error = db.fail(sql, params); if (error) throw error; }
         if (db.legacy && /\bscopes\b/.test(sql)) throw Object.assign(new Error('Unknown column scopes'), { code: 'ER_BAD_FIELD_ERROR' });
         if (/^\s*INSERT INTO user_api_tokens/i.test(sql)) {
@@ -140,11 +141,13 @@ test('invalid create scopes and names never reach storage', async t => {
         assert.match((await response.json()).error, /[\u4e00-\u9fff]/);
     }
     assert.equal(db.tokens.length, 0);
-    assert.equal(db.statements.length, 0);
+    assert.equal(db.statements.filter(row => !/FROM users WHERE id/.test(row.sql)).length, 0);
 });
 
 test('list, scope edit, status toggle and delete stay scoped to the owner', async t => {
-    const db = createDb({ tokens: [storedToken(1), storedToken(2, 'read', 'uid_2')] });
+    const db = createDb({ tokens: [storedToken(1), storedToken(2, 'read', 'uid_2')], users: [
+        { id: 'uid_1', username: 'alice', role: 'user', status: 1 }, { id: 'uid_admin', username: 'admin', role: 'admin', status: 1 },
+    ] });
     const base = await startApp(t, db);
     const list = await (await fetch(`${base}/api/tokens`, { headers: headers() })).json();
     assert.deepEqual(list.data.map(row => row.id), [1]);
@@ -177,7 +180,7 @@ test('PUT requires a valid status or nonempty scope subset, without partial upda
     }
     assert.equal(db.tokens[0].status, 1);
     assert.equal(db.tokens[0].scopes, 'upload,read,write');
-    assert.equal(db.statements.length, 0);
+    assert.equal(db.statements.filter(row => !/FROM users WHERE id/.test(row.sql)).length, 0);
 });
 
 test('authentication parses stored scopes, ignores unknown values and updates last_used_at', async t => {
@@ -206,14 +209,15 @@ test('missing or malformed stored scopes never grant compatibility permissions w
     assert.equal(db.statements.filter(row => /FROM user_api_tokens/.test(row.sql)).length, 1);
 });
 
-test('JWT sessions receive all scopes and do not query the API token table', async t => {
-    const db = createDb({ fail: () => new Error('must not query') });
+test('JWT sessions receive all scopes after a fresh user lookup, without querying API tokens', async t => {
+    const db = createDb({ fail: () => new Error('must not query token table') });
     const base = await startApp(t, db);
     const body = await (await fetch(`${base}/probe`, { headers: headers() })).json();
     assert.equal(body.type, 'jwt');
     assert.deepEqual(body.scopes, ALL_SCOPES);
     for (const scope of ALL_SCOPES) assert.equal((await fetch(`${base}/probe/${scope}`, { headers: headers() })).status, 200);
-    assert.equal(db.statements.length, 0);
+    assert.equal(db.statements.length, 4);
+    assert.ok(db.statements.every(row => /FROM users WHERE id/.test(row.sql)));
 });
 
 test('disabled tokens, disabled users, missing users and invalid credentials are rejected', async t => {
@@ -281,7 +285,7 @@ test('real database failures never grant fallback permissions or retry unsafe mu
             const response = await fetch(`${base}/api${path}`, { method, headers: headers(), ...(body ? { body: JSON.stringify(body) } : {}) });
             assert.equal(response.status, 500);
         }
-        assert.equal(db.statements.length, 5);
+        assert.equal(db.statements.filter(row => !/FROM users WHERE id/.test(row.sql)).length, 5);
     }
 });
 

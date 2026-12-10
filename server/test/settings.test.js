@@ -18,6 +18,9 @@ function createDb({ policy, missing = false, error = null, scopes = 'upload,read
     const db = { policy, missing, statements: [] };
     db.query = async (sql, params = []) => {
         db.statements.push({ sql, params });
+        if (/SELECT id, username, role, status FROM users WHERE id/.test(sql)) {
+            return [[{ id: params[0], username: params[0], role: params[0] === 'uid_admin' ? 'admin' : 'user', status: 1 }]];
+        }
         if (/FROM user_api_tokens/.test(sql)) {
             if (legacyScopes && /t\.scopes/.test(sql)) throw Object.assign(new Error('unknown scopes column'), { code: 'ER_BAD_FIELD_ERROR' });
             return [params[0] === hashToken(API_TOKEN)

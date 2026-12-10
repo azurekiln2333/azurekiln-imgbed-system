@@ -70,7 +70,7 @@ test('mount list permits upload or read scopes and never gives admin tokens glob
         assert.equal(response.status, expected, scopes.join(','));
         const body = await response.json();
         if (expected === 200) {
-            assert.match(statements[0].sql, /WHERE m.is_public = 1 OR m.owner_id = \?/);
+            assert.match(statements[0].sql, /WHERE \(m.is_public = 1 OR m.owner_id = \?\) AND m.status = 1 AND p.status = 1/);
             assert.deepEqual(statements[0].params, ['u1']);
         } else {
             assert.equal(body.code, 'insufficient_scope');

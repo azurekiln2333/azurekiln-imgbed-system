@@ -2,7 +2,12 @@ const { Router } = require('express');
 const axios = require('axios');
 const alist = require('../utils/alist');
 const { buildImageLinks, resolveBaseUrl } = require('../utils/publicUrl');
+const { Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 const { requireScope, isAdminSession } = require('../middleware/scope');
+const { isObject, validId, validNumericId, safeLog, safeStoragePath, httpUrl } = require('../middleware/security');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const { MAX_OBJECT_BYTES, checkedUrl, downloadUrl, downloadOptions } = require('../middleware/upstream');
 
 const VARIANTS = ['thumb', 'archive', 'live'];
 const warnedSchema = new Set();
@@ -49,13 +54,11 @@ async function downloadStoredObject(apiUrl, token, remotePath) {
         const info = await alist.getFileInfo(apiUrl, token, remotePath, false);
         rawUrl = info?.raw_url;
     } catch (err) {
-        console.warn('[Backup] 获取源文件直链失败，尝试下载路径:', err.message);
+        safeLog('[Backup] 获取源文件直链失败', err);
     }
-    const response = await axios.get(rawUrl || encodeURI(`${apiUrl}/d${remotePath}`), {
-        responseType: 'arraybuffer',
-        timeout: 30000,
-        ...(!rawUrl && token ? { headers: { Authorization: token } } : {}),
-    });
+    const url = rawUrl ? checkedUrl(rawUrl, apiUrl).href : downloadUrl(apiUrl, remotePath);
+    const response = await axios.get(url, downloadOptions(url, apiUrl, 'arraybuffer', rawUrl ? null : token));
+    if (response.data.byteLength > MAX_OBJECT_BYTES) throw new Error('storage object too large');
     return Buffer.from(response.data);
 }
 
@@ -93,120 +96,121 @@ async function findVariant(db, key, variant) {
     }
 }
 
-async function getDirectUrl(db, CONFIG, key, remotePathOverride = null) {
-    await db.query('UPDATE image_images SET last_accessed_at = NOW() WHERE image_key = ?', [key]);
+function validImageKey(key) {
+    return typeof key === 'string' && key.length <= 255 && /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(key) && !key.includes('..');
+}
 
+function missingImage() {
+    return Object.assign(new Error('image not found'), { publicStatus: 404 });
+}
+
+const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/heic', 'image/heif', 'image/jxl', 'image/svg+xml']);
+const LIVE_MIMES = new Set(['video/mp4', 'video/quicktime']);
+
+function storedMime(mime, variant) {
+    const allowed = variant === 'live' ? LIVE_MIMES : IMAGE_MIMES;
+    return typeof mime === 'string' && allowed.has(mime.toLowerCase()) ? mime.toLowerCase() : 'application/octet-stream';
+}
+
+async function getStoredObject(db, CONFIG, key, variantName) {
+    // DB membership and the stored path are the capability boundary. Never
+    // manufacture a path from the request key, even for an old/deleted row.
     const [rows] = await db.query(
-        `SELECT i.upload_path, p.api_host, m.mount_path, p.api_token, p.alist_username, p.alist_password
+        `SELECT i.image_key, i.upload_path, i.mime_type, i.mount_key, p.id AS provider_id,
+                p.api_host, p.api_token, p.alist_username, p.alist_password
          FROM image_images i
          LEFT JOIN image_mounts m ON i.mount_key = m.mount_key
          LEFT JOIN image_providers p ON m.provider_id = p.id
          WHERE i.image_key = ? AND i.status = 1 LIMIT 1`,
         [key]
     );
-
-    let apiUrl;
-    let remotePath;
-    let token = null;
-
-    if (rows.length && rows[0].api_host) {
-        apiUrl = rows[0].api_host;
-        if (rows[0].upload_path) {
-            remotePath = rows[0].upload_path;
-        } else if (rows[0].mount_path) {
-            remotePath = `${rows[0].mount_path}/${key}`;
-        } else {
-            remotePath = `${CONFIG.defaultAlist.mountPath}/${key}`;
-        }
-
-        if (rows[0].api_token) {
-            token = rows[0].api_token;
-        } else if (rows[0].alist_username && rows[0].alist_password) {
-            token = await alist.getToken({
-                api_host: apiUrl,
-                alist_username: rows[0].alist_username,
-                alist_password: rows[0].alist_password
-            }, CONFIG.defaultAlist);
-        }
-    } else {
-        apiUrl = CONFIG.defaultAlist.url;
-        remotePath = `${CONFIG.defaultAlist.mountPath}/${key}`;
-    }
-
-    if (remotePathOverride) remotePath = remotePathOverride;
-
-    let directUrl;
+    const image = rows[0];
+    if (!image || (!image.api_host && image.mount_key !== 'default')) throw missingImage();
+    const variant = await findVariant(db, key, variantName);
+    if (variantName && variantName !== 'thumb' && !variant) throw missingImage();
+    const remotePath = variant ? variant.upload_path : image.upload_path;
+    if (!safeStoragePath(remotePath)) throw missingImage();
+    const apiUrl = httpUrl(image.api_host || CONFIG.defaultAlist.url).href.replace(/\/+$/, '');
+    const provider = image.api_host ? {
+        api_host: apiUrl, api_token: image.api_token,
+        alist_username: image.alist_username, alist_password: image.alist_password,
+    } : {
+        api_host: apiUrl, api_token: CONFIG.defaultAlist.token,
+        alist_username: CONFIG.defaultAlist.username, alist_password: CONFIG.defaultAlist.password,
+    };
+    // Provider credentials must never fall through to default-provider secrets.
+    const token = provider.api_token || (provider.alist_username && provider.alist_password
+        ? await alist.getToken(provider, {}) : null);
+    let rawUrl;
     if (token) {
-        try {
-            const fileInfo = await alist.getFileInfo(apiUrl, token, remotePath, false);
-            directUrl = fileInfo?.raw_url;
-        } catch (err) {
-            console.warn('[img] getFileInfo 失败:', err.message);
-        }
+        try { rawUrl = (await alist.getFileInfo(apiUrl, token, remotePath, false))?.raw_url; }
+        catch (err) { safeLog('[Images] 获取直链失败', err); }
     }
-
-    if (!directUrl) {
-        directUrl = encodeURI(`${apiUrl}/d${remotePath}`);
-    }
-
-    return directUrl;
+    const url = rawUrl ? checkedUrl(rawUrl, apiUrl).href : downloadUrl(apiUrl, remotePath);
+    await db.query('UPDATE image_images SET last_accessed_at = NOW() WHERE image_key = ? AND status = 1', [key]);
+    return { url, apiUrl, token: rawUrl ? null : token, mime: storedMime(variant ? variant.mime_type : image.mime_type, variant ? variantName : undefined) };
 }
 
 function createImageRouter(db, CONFIG, authMiddleware) {
     const router = Router();
+    const backupLimit = createRateLimiter({ windowMs: 15 * 60000, max: 5, key: req => req.user.id });
+    const activeBackups = new Set();
 
-    router.get('/direct/:image_key', async (req, res) => {
-        const key = req.params.image_key;
+    const serve = direct => async (req, res) => {
         if (!validateVariant(req, res)) return;
-
-        try {
-            const variant = await findVariant(db, key, req.query.variant);
-            if (req.query.variant && req.query.variant !== 'thumb' && !variant) {
-                return res.status(404).json({ error: '图片变体不存在' });
-            }
-            const directUrl = await getDirectUrl(db, CONFIG, key, variant?.upload_path);
-            console.log('[direct] 获取到直链:', directUrl);
-            res.json({ success: true, url: directUrl });
-        } catch (err) {
-            console.error('[direct] 获取直链失败:', err.message);
-            // A failed variant lookup must never turn into a display download.
-            if (req.query.variant) return res.status(500).json({ error: '获取图片变体直链失败' });
-            const fallbackUrl = encodeURI(`${CONFIG.defaultAlist.url}/d${CONFIG.defaultAlist.mountPath}/${key}`);
-            res.json({ success: false, url: fallbackUrl, error: err.message });
-        }
-    });
-
-    router.get('/img/:image_key', async (req, res) => {
         const key = req.params.image_key;
-        if (!validateVariant(req, res)) return;
-
+        if (!validImageKey(key)) return res.status(404).json({ error: '图片不存在' });
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
         try {
-            const variant = await findVariant(db, key, req.query.variant);
-            if (req.query.variant && req.query.variant !== 'thumb' && !variant) {
-                return res.status(404).json({ error: '图片变体不存在' });
+            const object = await getStoredObject(db, CONFIG, key, req.query.variant);
+            if (direct) return res.json({ success: true, url: object.url });
+            const controller = new AbortController();
+            const abort = () => controller.abort();
+            const timer = setTimeout(abort, 30000);
+            res.once('close', abort);
+            try {
+                const response = await axios.get(object.url, {
+                    ...downloadOptions(object.url, object.apiUrl, 'stream', object.token), signal: controller.signal,
+                });
+                if (Number(response.headers?.['content-length']) > MAX_OBJECT_BYTES) {
+                    response.data.destroy();
+                    throw new Error('storage object too large');
+                }
+                res.setHeader('Content-Type', object.mime);
+                if (object.mime === 'application/octet-stream' || object.mime === 'image/svg+xml' || req.query.variant === 'archive') {
+                    res.setHeader('Content-Disposition', 'attachment');
+                }
+                let received = 0;
+                const bounded = new Transform({
+                    transform(chunk, _encoding, done) {
+                        received += chunk.length;
+                        done(received > MAX_OBJECT_BYTES ? new Error('storage object too large') : null, chunk);
+                    },
+                });
+                await pipeline(response.data, bounded, res);
+            } finally {
+                clearTimeout(timer);
+                res.removeListener('close', abort);
+                controller.abort();
             }
-            const directUrl = await getDirectUrl(db, CONFIG, key, variant?.upload_path);
-            console.log('[img] 获取到直链:', directUrl);
-
-            const response = await axios.get(directUrl, {
-                responseType: 'stream',
-                timeout: 15000,
-            });
-
-            res.setHeader('Content-Type', variant?.mime_type || response.headers['content-type'] || 'image/jpeg');
-            res.setHeader('Cache-Control', 'public, max-age=86400');
-
-            response.data.pipe(res);
-
         } catch (err) {
-            console.error('[img] 获取图片失败:', err.message);
-            res.status(500).send('Image fetch failed');
+            safeLog('[Images] 读取失败', err);
+            if (res.destroyed) return;
+            if (res.headersSent) return res.destroy();
+            res.removeHeader('Content-Type');
+            res.removeHeader('Content-Disposition');
+            res.status(err.publicStatus === 404 ? 404 : 500).json({ error: err.publicStatus === 404 ? '图片不存在' : '图片读取失败' });
         }
-    });
+    };
+    router.get('/direct/:image_key', serve(true));
+    router.get('/img/:image_key', serve(false));
 
     router.get('/images', authMiddleware, requireScope('read'), async (req, res) => {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 20;
+        const page = Math.min(1000000, Math.max(1, parseInt(req.query.page, 10) || 1));
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+        if (req.query.q !== undefined && (typeof req.query.q !== 'string' || req.query.q.length > 255)) return res.status(400).json({ error: '搜索条件无效' });
         const q = req.query.q ? `%${req.query.q}%` : null;
         const offset = (page - 1) * limit;
 
@@ -275,12 +279,13 @@ function createImageRouter(db, CONFIG, authMiddleware) {
             });
             res.json({ data, total, page, limit, pages: Math.ceil(total / limit) });
         } catch (err) {
-            console.error(err);
+            safeLog('[Images] 查询失败', err);
             res.status(500).json({ error: '查询失败' });
         }
     });
 
     router.delete('/images/:id', authMiddleware, requireScope('write'), async (req, res) => {
+        if (!validNumericId(req.params.id)) return res.status(404).json({ error: '图片不存在' });
         try {
             const [result] = await db.query(
                 `UPDATE image_images SET status = 0 WHERE id = ? AND status = 1${imageOwnerClause(req, 'image_images')}`,
@@ -293,6 +298,7 @@ function createImageRouter(db, CONFIG, authMiddleware) {
 
             res.json({ success: true });
         } catch (err) {
+            safeLog('[Images] 删除失败', err);
             res.status(500).json({ error: '删除失败' });
         }
     });
@@ -300,6 +306,11 @@ function createImageRouter(db, CONFIG, authMiddleware) {
     router.patch('/images/:image_key', authMiddleware, requireScope('write'), async (req, res) => {
         const { description } = req.body || {};
         const imageKey = req.params.image_key;
+        if (!validImageKey(imageKey)) return res.status(404).json({ error: '图片不存在' });
+        if (req.body !== undefined && (!isObject(req.body) || (description !== undefined && description !== null
+            && (typeof description !== 'string' || description.length > 500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(description))))) {
+            return res.status(400).json({ error: '图片描述必须是不超过 500 字的文本' });
+        }
 
         try {
             const [result] = await db.query(
@@ -313,6 +324,7 @@ function createImageRouter(db, CONFIG, authMiddleware) {
 
             res.json({ success: true });
         } catch (err) {
+            safeLog('[Images] 更新失败', err);
             res.status(500).json({ error: '更新失败' });
         }
     });
@@ -374,12 +386,14 @@ function createImageRouter(db, CONFIG, authMiddleware) {
                 ...counts
             });
         } catch (err) {
+            safeLog('[Images] 统计失败', err);
             res.status(500).json({ error: '统计查询失败' });
         }
     });
 
     router.get('/images/:image_key/backups', authMiddleware, requireScope('read'), async (req, res) => {
         const imageKey = req.params.image_key;
+        if (!validImageKey(imageKey)) return res.status(404).json({ error: '图片不存在' });
 
         try {
             const image = await getOwnedImage(db, req, imageKey);
@@ -399,15 +413,18 @@ function createImageRouter(db, CONFIG, authMiddleware) {
                 [imageKey, mainMountKey, ...imageOwnerParams(req)]
             );
 
-            res.json({ data: backups });
+            res.json({ data: backups.map(row => ({ ...row, error_msg: row.error_msg ? '备份失败，请检查存储配置' : row.error_msg })) });
         } catch (err) {
-            console.error(err);
+            safeLog('[Backup] 查询失败', err);
             res.status(500).json({ error: '查询备份状态失败' });
         }
     });
 
-    router.post('/images/:image_key/backup', authMiddleware, requireScope('write'), async (req, res) => {
+    router.post('/images/:image_key/backup', authMiddleware, requireScope('write'), backupLimit, async (req, res) => {
         const imageKey = req.params.image_key;
+        if (!validImageKey(imageKey)) return res.status(404).json({ error: '图片不存在' });
+        if (activeBackups.size >= 2 || activeBackups.has(req.user.id)) return res.status(503).json({ error: '备份服务繁忙，请稍后重试' });
+        activeBackups.add(req.user.id);
 
         try {
             const [images] = await db.query(
@@ -432,25 +449,29 @@ function createImageRouter(db, CONFIG, authMiddleware) {
             );
             if (!backupMounts.length) return res.status(400).json({ error: '没有可用的备份挂载点' });
 
-            const mainProvider = {
-                api_host: image.api_host || CONFIG.defaultAlist.url,
-                api_token: image.api_token || (!image.api_host ? CONFIG.defaultAlist.token : null),
-                alist_username: image.alist_username,
-                alist_password: image.alist_password,
+            if (!image.api_host && image.mount_key !== 'default') throw missingImage();
+            const mainProvider = image.api_host ? {
+                api_host: httpUrl(image.api_host).href.replace(/\/+$/, ''), api_token: image.api_token,
+                alist_username: image.alist_username, alist_password: image.alist_password,
+            } : {
+                api_host: httpUrl(CONFIG.defaultAlist.url).href.replace(/\/+$/, ''), api_token: CONFIG.defaultAlist.token,
+                alist_username: CONFIG.defaultAlist.username, alist_password: CONFIG.defaultAlist.password,
             };
-            const token = await alist.getToken(mainProvider, CONFIG.defaultAlist);
+            const token = await alist.getToken(mainProvider, {});
             if (!token) return res.status(500).json({ error: '主存储认证失败' });
 
             const variants = await getManualVariants(db, imageKey);
             const objects = [
-                { name: imageKey, upload_path: image.upload_path || `${image.main_mount_path || CONFIG.defaultAlist.mountPath}/${imageKey}` },
+                { name: imageKey, upload_path: image.upload_path },
                 ...variants.map(variant => ({ name: variant.object_name, upload_path: variant.upload_path })),
             ];
+            if (objects.some(object => !validImageKey(object.name) || !safeStoragePath(object.upload_path))) throw missingImage();
             const buffers = new Map();
             const results = [];
             for (const backupMount of backupMounts) {
                 // Use the uploader's directory even when an admin is doing the
                 // backup on their behalf. Mirror upload.js's naming contract.
+                if (!safeStoragePath(backupMount.mount_path) || (Number(image.is_private) === 1 && !validId(image.uploader_id))) throw missingImage();
                 const root = backupMount.mount_path.replace(/\/+$/, '');
                 const directory = Number(image.is_private) === 1 ? `users/${image.uploader_id}` : 'public';
                 const backupPath = `${root}/${directory}/${imageKey}`;
@@ -479,9 +500,10 @@ function createImageRouter(db, CONFIG, authMiddleware) {
                         }
                         const result = await alist.uploadToBackup(backupProvider, CONFIG.defaultAlist,
                             `${root}/${directory}/${object.name}`, buffer);
-                        if (!result.success) errors.push(`${object.name}: ${result.message || '上传失败'}`);
+                        if (!result.success) errors.push('对象备份上传失败');
                     } catch (err) {
-                        errors.push(`${object.name}: ${err.message}`);
+                        safeLog('[Backup] 对象复制失败', err);
+                        errors.push('对象备份复制失败');
                     }
                 }
 
@@ -503,8 +525,12 @@ function createImageRouter(db, CONFIG, authMiddleware) {
 
             res.json({ success: true, results });
         } catch (err) {
-            console.error('[Backup] 手动备份失败:', err.message);
-            res.status(500).json({ error: '备份失败', detail: err.message });
+            safeLog('[Backup] 手动备份失败', err);
+            res.status(err.publicStatus === 404 ? 404 : 500).json({ error: err.publicStatus === 404 ? '图片不存在' : '备份失败' });
+        } finally {
+            // Keep admission until work actually finishes, including after a
+            // client disconnect; closing a socket must not free a live job.
+            activeBackups.delete(req.user.id);
         }
     });
 

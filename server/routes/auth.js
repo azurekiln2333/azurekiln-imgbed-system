@@ -1,90 +1,91 @@
 const { Router } = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const crypto = require('crypto');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const { isObject, validUsername, validPassword, newUserId, safeLog, withUserLock } = require('../middleware/security');
 
-function generateUserId() {
-    const random = crypto.randomBytes(4).toString('hex');
-    return `uid_${random}`;
+// Cost-matched dummy comparison prevents a missing username from taking the
+// cheap path. No usable account/password is associated with this constant.
+const DUMMY_HASH = '$2a$12$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
+
+async function bootstrapAdmin(db, CONFIG) {
+    const username = CONFIG.bootstrapAdminUsername;
+    const password = CONFIG.bootstrapAdminPassword;
+    if (!username && !password) return;
+    if (!validUsername(username) || !validPassword(password)) throw new Error('管理员引导用户名或密码不符合安全要求');
+    const hash = await bcrypt.hash(password, 12);
+    await withUserLock(db, async connection => {
+        const [[{ total }]] = await connection.query('SELECT COUNT(*) AS total FROM users');
+        if (Number(total) !== 0) return;
+        await connection.query(
+            'INSERT INTO users (id, username, password_hash, role, status) VALUES (?, ?, ?, ?, 1)',
+            [newUserId(), username, hash, 'admin']
+        );
+    });
 }
 
 function createAuthRouter(db, CONFIG) {
     const router = Router();
+    const ip = req => req.ip || req.socket?.remoteAddress || 'unknown';
+    const loginIp = createRateLimiter({ windowMs: 15 * 60000, max: 30, key: ip });
+    const loginAccount = createRateLimiter({
+        windowMs: 15 * 60000, max: 10,
+        key: req => `${ip(req)}:${typeof req.body?.username === 'string' ? req.body.username.normalize('NFKC').toLowerCase().slice(0, 100) : 'invalid'}`,
+    });
+    const registration = createRateLimiter({ windowMs: 60 * 60000, max: 5, key: ip });
+    const allowRegister = CONFIG.allowRegister === true;
+    const session = user => ({
+        token: jwt.sign({ id: user.id }, CONFIG.jwtSecret, { algorithm: 'HS256', expiresIn: CONFIG.jwtExpires || '7d' }),
+        user: { id: user.id, username: user.username, role: user.role },
+    });
+    router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
+    router.get('/config', (_req, res) => res.json({ allow_register: allowRegister }));
 
-    router.post('/login', async (req, res) => {
-        const { username, password } = req.body || {};
-
-        if (!username || !password) {
-            return res.status(400).json({ error: '用户名和密码不能为空' });
+    router.post('/login', loginIp, loginAccount, async (req, res) => {
+        const body = req.body;
+        if (!isObject(body) || typeof body.username !== 'string' || body.username.length < 1 || body.username.length > 50
+            || /[\u0000-\u001f\u007f]/.test(body.username) || !validPassword(body.password, false)) {
+            return res.status(400).json({ error: '用户名或密码格式无效' });
         }
-
         try {
             const [rows] = await db.query(
                 'SELECT id, username, password_hash, role, status FROM users WHERE username = ? LIMIT 1',
-                [username]
+                [body.username]
             );
             const user = rows[0];
-
-            if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+            const matches = await bcrypt.compare(body.password, user?.password_hash || DUMMY_HASH);
+            if (!user || !matches || Number(user.status) !== 1) {
                 return res.status(401).json({ error: '用户名或密码错误' });
             }
-
-            if (user.status !== 1) {
-                return res.status(403).json({ error: '账号已被禁用' });
-            }
-
-            const token = jwt.sign(
-                { id: user.id, username: user.username, role: user.role },
-                CONFIG.jwtSecret,
-                { expiresIn: CONFIG.jwtExpires }
-            );
-
-            res.json({ token, user: { id: user.id, username: user.username, role: user.role } });
+            res.json(session(user));
         } catch (err) {
-            console.error(err);
+            safeLog('[Auth] 登录失败', err);
             res.status(500).json({ error: '服务器错误' });
         }
     });
 
-    router.post('/register', async (req, res) => {
-        const { username, password } = req.body || {};
-
-        if (!username || !password) {
-            return res.status(400).json({ error: '用户名和密码不能为空' });
+    router.post('/register', registration, async (req, res) => {
+        if (!allowRegister) return res.status(403).json({ error: '公开注册已关闭，请联系管理员', code: 'registration_closed' });
+        const body = req.body;
+        if (!isObject(body) || !validUsername(body.username)) {
+            return res.status(400).json({ error: '用户名须为 3–20 位字母、数字、点、下划线或连字符' });
         }
-
-        if (username.length < 3 || username.length > 20) {
-            return res.status(400).json({ error: '用户名长度需在3-20之间' });
-        }
-
+        if (!validPassword(body.password)) return res.status(400).json({ error: '密码至少 12 个字符且不超过 72 个 UTF-8 字节' });
         try {
-            const [existing] = await db.query('SELECT id FROM users WHERE username = ? LIMIT 1', [username]);
-            if (existing.length) {
-                return res.status(400).json({ error: '用户名已存在' });
-            }
-
-            const userId = generateUserId();
-            const passwordHash = await bcrypt.hash(password, 10);
-
-            await db.query(
+            const user = { id: newUserId(), username: body.username, role: 'user' };
+            const hash = await bcrypt.hash(body.password, 12);
+            await withUserLock(db, connection => connection.query(
                 'INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, ?)',
-                [userId, username, passwordHash, 'user']
-            );
-
-            const token = jwt.sign(
-                { id: userId, username, role: 'user' },
-                CONFIG.jwtSecret,
-                { expiresIn: CONFIG.jwtExpires }
-            );
-
-            res.json({ token, user: { id: userId, username, role: 'user' } });
+                [user.id, user.username, hash, user.role]
+            ));
+            res.json(session(user));
         } catch (err) {
-            console.error(err);
+            if (err.code === 'ER_DUP_ENTRY') return res.status(400).json({ error: '用户名不可用' });
+            safeLog('[Auth] 注册失败', err);
             res.status(500).json({ error: '注册失败' });
         }
     });
-
     return router;
 }
 
-module.exports = { createAuthRouter };
+module.exports = { createAuthRouter, bootstrapAdmin };

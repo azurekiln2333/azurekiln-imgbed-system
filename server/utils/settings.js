@@ -121,8 +121,8 @@ async function getCompressionPolicy(db) {
                 } else {
                     warnOnce('invalid-policy', `压缩策略无效，使用默认值: ${result.error}`);
                 }
-            } catch (err) {
-                warnOnce('invalid-json', `压缩策略 JSON 无效，使用默认值: ${err.message}`);
+            } catch {
+                warnOnce('invalid-json', '压缩策略 JSON 无效，使用默认值');
             }
         }
     } catch (err) {

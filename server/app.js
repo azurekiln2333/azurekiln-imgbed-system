@@ -2,10 +2,12 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const mysql = require('mysql2/promise');
-const fs = require('fs');
-
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const jwt = require('jsonwebtoken');
 const { authMiddleware } = require('./middleware/auth');
-const { createAuthRouter } = require('./routes/auth');
+const { safeLog, httpUrl } = require('./middleware/security');
+const { createAuthRouter, bootstrapAdmin } = require('./routes/auth');
 const { createUploadRouter } = require('./routes/upload');
 const { createImageRouter } = require('./routes/images');
 const { createProviderRouter } = require('./routes/providers');
@@ -13,46 +15,64 @@ const { createUserRouter } = require('./routes/users');
 const { createTokenRouter } = require('./routes/tokens');
 const { createSettingsRouter } = require('./routes/settings');
 
-const CONFIG = {
-    port: process.env.PORT || 4000,
-    publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, ''),
-    jwtSecret: process.env.JWT_SECRET || 'change_this_secret',
-    jwtExpires: process.env.JWT_EXPIRES || '7d',
-
-    db: {
-        host: process.env.DB_HOST || 'localhost',
-        port: parseInt(process.env.DB_PORT) || 3306,
-        user: process.env.DB_USER || 'root',
-        password: process.env.DB_PASSWORD || '',
-        database: process.env.DB_NAME || 'imagehost',
-        waitForConnections: true,
-        connectionLimit: parseInt(process.env.DB_CONNECTION_LIMIT) || 10,
-        charset: 'utf8mb4',
-    },
-
-    defaultAlist: {
-        url: process.env.ALIST_URL || 'http://localhost:5244',
-        token: process.env.ALIST_TOKEN || '',
-        username: process.env.ALIST_USERNAME || '',
-        password: process.env.ALIST_PASSWORD || '',
-        mountPath: process.env.ALIST_MOUNT_PATH || '/hi168',
+function createConfig(env = process.env) {
+    const configuredSecret = env.JWT_SECRET || '';
+    const weak = Buffer.byteLength(configuredSecret) < 32 || new Set(configuredSecret).size < 10
+        || /change.?this|change.?me|example|replace.?me|your.?secret/i.test(configuredSecret);
+    if (env.NODE_ENV === 'production' && weak) throw new Error('生产环境必须设置至少 32 字节的随机 JWT_SECRET');
+    const jwtSecret = configuredSecret || crypto.randomBytes(48).toString('hex');
+    const jwtExpires = env.JWT_EXPIRES || '7d';
+    const probe = jwt.decode(jwt.sign({ id: 'config-check' }, jwtSecret, { algorithm: 'HS256', expiresIn: jwtExpires }));
+    if (!probe || probe.exp <= probe.iat || probe.exp - probe.iat > 30 * 86400) throw new Error('JWT_EXPIRES 必须在 1 秒到 30 天之间');
+    const corsOrigins = (env.CORS_ORIGINS || '*').split(',').map(value => value.trim()).filter(Boolean);
+    for (const origin of corsOrigins) {
+        if (origin !== '*' && new URL(origin).origin !== origin) throw new Error('CORS_ORIGINS 必须包含有效的完整来源');
+        if (origin !== '*' && !/^https?:\/\//.test(origin)) throw new Error('CORS_ORIGINS 仅支持 HTTP(S)');
     }
-};
+    const publicBaseUrl = (env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+    if (publicBaseUrl) {
+        const parsed = httpUrl(publicBaseUrl);
+        if (parsed.search) throw new Error('PUBLIC_BASE_URL 不允许查询参数');
+    }
+    return {
+        port: Number(env.PORT) || 4000,
+        publicBaseUrl,
+        // publicUrl.js consumes the explicit allowlist when no fixed base exists.
+        publicHosts: env.PUBLIC_HOSTS || '',
+        jwtSecret, jwtExpires, corsOrigins,
+        allowRegister: env.ALLOW_REGISTER === 'true',
+        bootstrapAdminUsername: env.BOOTSTRAP_ADMIN_USERNAME || '',
+        bootstrapAdminPassword: env.BOOTSTRAP_ADMIN_PASSWORD || '',
+        db: {
+            host: env.DB_HOST || 'localhost', port: Number(env.DB_PORT) || 3306,
+            user: env.DB_USER || 'root', password: env.DB_PASSWORD || '', database: env.DB_NAME || 'imagehost',
+            waitForConnections: true, connectionLimit: Number(env.DB_CONNECTION_LIMIT) || 10, charset: 'utf8mb4',
+        },
+        defaultAlist: {
+            url: env.ALIST_URL || 'http://localhost:5244', token: env.ALIST_TOKEN || '',
+            username: env.ALIST_USERNAME || '', password: env.ALIST_PASSWORD || '', mountPath: env.ALIST_MOUNT_PATH || '/hi168',
+        },
+    };
+}
 
-const app = express();
-// Only the same-host nginx may supply forwarded protocol/host information.
-app.set('trust proxy', 'loopback');
-let db;
-
-(async () => {
-    db = await mysql.createPool(CONFIG.db);
-    console.log('数据库连接成功');
-
+function createApp(db, CONFIG) {
+    const app = express();
+    app.disable('x-powered-by');
+    app.set('trust proxy', 'loopback');
+    app.use((_req, res, next) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+        res.setHeader('Cache-Control', 'no-store');
+        next();
+    });
+    const origins = CONFIG.corsOrigins || ['*'];
+    // Bearer-only API: no ambient cookie authentication and no credentialed
+    // CORS. A wildcard is intentional for third-party upload clients.
+    app.use(cors({ origin: origins.includes('*') ? '*' : (origin, done) => done(null, !origin || origins.includes(origin)), credentials: false }));
+    app.use(express.json({ limit: '64kb', strict: true }));
     const auth = authMiddleware(CONFIG, db);
-
-    app.use(cors({ origin: '*' }));
-    app.use(express.json());
-
     app.use('/api/auth', createAuthRouter(db, CONFIG));
     app.use('/api', createImageRouter(db, CONFIG, auth));
     app.use('/api', createUploadRouter(db, CONFIG, auth));
@@ -60,9 +80,31 @@ let db;
     app.use('/api', createUserRouter(db, auth));
     app.use('/api', createTokenRouter(db, auth));
     app.use('/api', createSettingsRouter(db, auth));
-
-    app.listen(CONFIG.port, '127.0.0.1', () => {
-        console.log(`图床服务已启动: http://127.0.0.1:${CONFIG.port}`);
-        if (!fs.existsSync('uploads')) fs.mkdirSync('uploads');
+    app.use((_req, res) => res.status(404).json({ error: '接口不存在' }));
+    app.use((err, _req, res, _next) => {
+        safeLog('[API] 请求失败', err);
+        if (res.headersSent) return res.destroy();
+        if (err.type === 'entity.too.large') return res.status(413).json({ error: '请求体过大' });
+        if (err instanceof SyntaxError || err instanceof URIError) return res.status(400).json({ error: '请求格式无效' });
+        res.status(500).json({ error: '服务器错误' });
     });
-})();
+    return app;
+}
+
+async function start() {
+    const CONFIG = createConfig();
+    const db = mysql.createPool(CONFIG.db);
+    try {
+        await db.query('SELECT 1');
+        await bootstrapAdmin(db, CONFIG);
+        fs.mkdirSync('uploads', { recursive: true, mode: 0o700 });
+        const app = createApp(db, CONFIG);
+        return app.listen(CONFIG.port, '127.0.0.1', () => console.log('图床服务已启动'));
+    } catch (err) {
+        await db.end();
+        throw err;
+    }
+}
+
+if (require.main === module) start().catch(err => { safeLog('[Startup] 启动失败', err); process.exitCode = 1; });
+module.exports = { createConfig, createApp, start };

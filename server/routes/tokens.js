@@ -1,5 +1,7 @@
 const { Router } = require('express');
 const crypto = require('crypto');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const { isObject, validNumericId, safeLog } = require('../middleware/security');
 const { hashToken, TOKEN_SCOPES, parseTokenScopes } = require('../middleware/auth');
 
 const TOKEN_PREFIX_LENGTH = 8;
@@ -32,10 +34,11 @@ function migrationRequired(res) {
 
 function createTokenRouter(db, authMiddleware) {
     const router = Router();
+    const createLimit = createRateLimiter({ windowMs: 60 * 60000, max: 30, key: req => req.user.id });
 
     // 令牌管理接口仅允许 JWT 登录用户操作；用 API 令牌调用一律拒绝
     const jwtOnly = (req, res, next) => authMiddleware(req, res, () => {
-        if (req.authType === 'token') {
+        if (req.authType !== 'jwt') {
             return res.status(403).json({ error: 'API 令牌不能管理令牌' });
         }
         next();
@@ -47,27 +50,29 @@ function createTokenRouter(db, authMiddleware) {
             let legacy = false;
             try {
                 [rows] = await db.query(
-                    `SELECT ${VIEW_FIELDS}, scopes FROM user_api_tokens WHERE user_id = ? ORDER BY id DESC`,
+                    `SELECT ${VIEW_FIELDS}, scopes FROM user_api_tokens WHERE user_id = ? ORDER BY id DESC LIMIT 1000`,
                     [req.user.id]
                 );
             } catch (err) {
                 if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
                 [rows] = await db.query(
-                    `SELECT ${VIEW_FIELDS} FROM user_api_tokens WHERE user_id = ? ORDER BY id DESC`,
+                    `SELECT ${VIEW_FIELDS} FROM user_api_tokens WHERE user_id = ? ORDER BY id DESC LIMIT 1000`,
                     [req.user.id]
                 );
                 legacy = true;
             }
             res.json({ data: rows.map(row => toView(row, legacy)) });
         } catch (err) {
-            console.error('[Tokens] 查询失败:', err.message);
+            safeLog('[Tokens] 查询失败', err);
             res.status(500).json({ error: '查询令牌失败' });
         }
     });
 
-    router.post('/tokens', jwtOnly, async (req, res) => {
-        const body = req.body || {};
-        const name = String(body.name || '').trim();
+    router.post('/tokens', jwtOnly, createLimit, async (req, res) => {
+        const body = req.body;
+        if (!isObject(body) || typeof body.name !== 'string') return res.status(400).json({ error: '令牌名称必须是文本' });
+        const name = body.name.trim();
+        if (/[\u0000-\u001f\u007f]/.test(name)) return res.status(400).json({ error: '令牌名称不能包含控制字符' });
         if (!name) return res.status(400).json({ error: '令牌名称不能为空' });
         if (name.length > 50) return res.status(400).json({ error: '令牌名称不能超过 50 个字符' });
         const scopes = validateScopes(body.scopes === undefined ? ['upload'] : body.scopes);
@@ -87,7 +92,7 @@ function createTokenRouter(db, authMiddleware) {
             // 明文令牌只在此次响应中返回一次，数据库仅保存哈希
             res.json({ success: true, token, data: toView(rows[0]) });
         } catch (err) {
-            console.error('[Tokens] 创建失败:', err.message);
+            safeLog('[Tokens] 创建失败', err);
             // Never retry an INSERT without scopes: that could mint a full-scope
             // token after the caller explicitly requested a limited one.
             if (err.code === 'ER_BAD_FIELD_ERROR') return migrationRequired(res);
@@ -96,7 +101,9 @@ function createTokenRouter(db, authMiddleware) {
     });
 
     router.put('/tokens/:id', jwtOnly, async (req, res) => {
-        const body = req.body || {};
+        if (!validNumericId(req.params.id)) return res.status(404).json({ error: '令牌不存在' });
+        const body = req.body;
+        if (!isObject(body)) return res.status(400).json({ error: '请求必须是 JSON 对象' });
         const hasStatus = Object.prototype.hasOwnProperty.call(body, 'status');
         const hasScopes = Object.prototype.hasOwnProperty.call(body, 'scopes');
         if (!hasStatus && !hasScopes) return res.status(400).json({ error: '请提供状态或权限范围' });
@@ -117,13 +124,14 @@ function createTokenRouter(db, authMiddleware) {
             if (!result.affectedRows) return res.status(404).json({ error: '令牌不存在' });
             res.json({ success: true });
         } catch (err) {
-            console.error('[Tokens] 更新失败:', err.message);
+            safeLog('[Tokens] 更新失败', err);
             if (hasScopes && err.code === 'ER_BAD_FIELD_ERROR') return migrationRequired(res);
             res.status(500).json({ error: '更新令牌失败' });
         }
     });
 
     router.delete('/tokens/:id', jwtOnly, async (req, res) => {
+        if (!validNumericId(req.params.id)) return res.status(404).json({ error: '令牌不存在' });
         try {
             const [result] = await db.query(
                 'DELETE FROM user_api_tokens WHERE id = ? AND user_id = ?',
@@ -132,7 +140,7 @@ function createTokenRouter(db, authMiddleware) {
             if (!result.affectedRows) return res.status(404).json({ error: '令牌不存在' });
             res.json({ success: true });
         } catch (err) {
-            console.error('[Tokens] 删除失败:', err.message);
+            safeLog('[Tokens] 删除失败', err);
             res.status(500).json({ error: '删除令牌失败' });
         }
     });

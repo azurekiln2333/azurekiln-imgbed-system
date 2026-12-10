@@ -19,7 +19,7 @@ function schemaError(code = 'ER_NO_SUCH_TABLE') {
 function createDb(options = {}) {
     const db = { statements: [] };
     const image = options.image === undefined ? {
-        upload_path: `/mount/users/uid_1/${KEY}`,
+        upload_path: `/mount/users/uid_1/${KEY}`, mime_type: 'image/avif', mount_key: 'main',
         api_host: 'https://provider.example', mount_path: '/mount', api_token: null,
     } : options.image;
     db.query = async (sql, params = []) => {
@@ -99,10 +99,17 @@ test('display image and direct URLs keep their existing paths without a variant 
     const response = await fetch(`${base}/img/${KEY}`);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'image/avif');
-    assert.equal(response.headers.get('cache-control'), 'public, max-age=86400');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(await response.text(), 'stored object');
     assert.equal(external.downloads[0].url, `https://provider.example/d/mount/users/uid_1/${KEY}`);
-    assert.deepEqual(external.downloads[0].options, { responseType: 'stream', timeout: 15000 });
+    const request = external.downloads[0].options;
+    assert.equal(request.responseType, 'stream');
+    assert.equal(request.timeout, 15000);
+    assert.equal(request.maxContentLength, 64 * 1024 * 1024);
+    assert.equal(request.maxRedirects, 3);
+    assert.equal(request.proxy, false);
+    assert.equal(typeof request.beforeRedirect, 'function');
     assert.equal(db.statements.some(item => /image_variants/.test(item.sql)), false);
     assert.equal(db.statements.filter(item => /last_accessed_at/.test(item.sql)).length, 2);
 });
@@ -146,7 +153,7 @@ test('variant URL resolution reuses provider API tokens and raw signed URLs', as
 
 test('variant URL resolution reuses provider login credentials', async t => {
     const db = createDb({
-        image: { api_host: 'https://provider.example', alist_username: 'alice', alist_password: 'secret' },
+        image: { upload_path: '/mount/photo.avif', api_host: 'https://provider.example', alist_username: 'alice', alist_password: 'secret' },
         variants: { archive: { upload_path: '/mount/photo.orig.jpg', mime_type: 'image/jpeg' } },
     });
     const { base, external } = await startApp(t, db);
@@ -154,14 +161,14 @@ test('variant URL resolution reuses provider login credentials', async t => {
     assert.deepEqual(await response.json(), { success: true, url: 'https://provider.example/d/mount/photo.orig.jpg' });
     assert.deepEqual(external.tokens[0], [
         { api_host: 'https://provider.example', alist_username: 'alice', alist_password: 'secret' },
-        CONFIG.defaultAlist,
+        {},
     ]);
     assert.deepEqual(external.fileInfo[0], ['https://provider.example', 'resolved-token', '/mount/photo.orig.jpg', false]);
 });
 
 test('variant URLs retain the stored path when using the default provider', async t => {
     const db = createDb({
-        image: { api_host: null },
+        image: { api_host: null, mount_key: 'default' },
         variants: { thumb: { upload_path: '/default/public/photo.thumb.webp', mime_type: 'image/webp' } },
     });
     const { base } = await startApp(t, db);
@@ -192,7 +199,7 @@ for (const code of ['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR']) {
             for (const variant of ['archive', 'live']) {
                 const missing = await fetch(`${base}/${endpoint}/${KEY}?variant=${variant}`);
                 assert.equal(missing.status, 404);
-                assert.equal((await missing.json()).error, '图片变体不存在');
+                assert.equal((await missing.json()).error, '图片不存在');
             }
         }
         assert.equal(external.downloads.length, 1);
@@ -224,18 +231,30 @@ test('unknown, empty, repeated and object variants return 400 before any databas
     assert.equal(db.statements.length, 0);
 });
 
-test('old links still resolve mount paths or the default provider without a stored upload path', async t => {
+test('legacy records without a stored path are 404 instead of building paths from keys', async t => {
     const db = createDb({ image: { api_host: 'https://provider.example', mount_path: '/old folder' } });
-    const { base } = await startApp(t, db);
-    const response = await fetch(`${base}/direct/old.jpg`);
-    assert.equal((await response.json()).url, 'https://provider.example/d/old%20folder/old.jpg');
+    const { base, external } = await startApp(t, db);
+    for (const endpoint of ['img', 'direct']) {
+        const response = await fetch(`${base}/${endpoint}/old.jpg`);
+        assert.equal(response.status, 404);
+        assert.deepEqual(await response.json(), { error: '图片不存在' });
+    }
+    assert.equal(external.downloads.length, 0);
 });
 
-test('old links without a database row still use the existing default fallback', async t => {
+test('unknown and deleted links never fall back to the default mount', async t => {
     const db = createDb({ image: null });
-    const { base } = await startApp(t, db);
-    const response = await fetch(`${base}/direct/old.jpg`);
-    assert.deepEqual(await response.json(), { success: true, url: 'https://default.example/d/default/old.jpg' });
+    const { base, external } = await startApp(t, db);
+    for (const endpoint of ['img', 'direct']) {
+        for (const query of ['', '?variant=thumb', '?variant=archive']) {
+            const response = await fetch(`${base}/${endpoint}/old.jpg${query}`);
+            assert.equal(response.status, 404);
+            assert.deepEqual(await response.json(), { error: '图片不存在' });
+        }
+    }
+    assert.equal(external.downloads.length, 0);
+    assert.equal(external.fileInfo.length, 0);
+    assert.equal(db.statements.some(row => /UPDATE/.test(row.sql)), false);
 });
 
 test('provider file info failures still fall back to its download URL', async t => {
@@ -259,11 +278,11 @@ test('real variant query errors return 500 instead of being treated as an old sc
     assert.equal(external.downloads.length, 0);
 });
 
-test('legacy direct lookup failure keeps the original JSON fallback', async t => {
-    const { base } = await startApp(t, createDb({ error: new Error('offline') }));
+test('direct lookup failures never expose error details or manufacture storage URLs', async t => {
+    const { base } = await startApp(t, createDb({ error: new Error('offline password=secret') }));
     const response = await fetch(`${base}/direct/old.jpg`);
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { success: false, url: 'https://default.example/d/default/old.jpg', error: 'offline' });
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: '图片读取失败' });
 });
 
 test('image lists include compression fields and use one batched variant query per page', async t => {
@@ -366,6 +385,20 @@ test('legacy stats fall back to stored bytes when original_size is unavailable',
 test('stats do not hide non-schema errors', async t => {
     const { base } = await startApp(t, createDb({ error: new Error('offline') }));
     assert.equal((await fetch(`${base}/stats`, { headers: AUTH })).status, 500);
+});
+
+test('image lists clamp expensive limits/pages and reject structured searches', async t => {
+    const db = createDb();
+    const { base } = await startApp(t, db);
+    const response = await fetch(`${base}/images?page=999999999999&limit=999999999999`, { headers: AUTH });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.limit, 100); assert.equal(body.page, 1000000);
+    const page = db.statements.find(row => /LIMIT \? OFFSET \?/.test(row.sql));
+    assert.deepEqual(page.params, [100, 99999900]);
+    const before = db.statements.length;
+    assert.equal((await fetch(`${base}/images?q[password]=secret`, { headers: AUTH })).status, 400);
+    assert.equal(db.statements.length, before);
 });
 
 test('lists and stats still require authentication', async t => {

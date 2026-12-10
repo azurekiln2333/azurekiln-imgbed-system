@@ -75,6 +75,10 @@ function createDb(options = {}) {
     };
     db.query = async (sql, params = []) => {
         db.statements.push({ sql, params });
+        if (/SELECT id, username, role, status FROM users WHERE id/.test(sql)) {
+            const user = Object.values(USERS).find(user => user.id === params[0]);
+            return [user ? [{ ...user, username: user.id, status: 1 }] : []];
+        }
         if (/FROM user_api_tokens/.test(sql)) {
             if (options.legacyScopes && /t\.scopes/.test(sql)) throw Object.assign(new Error('old scopes column'), { code: 'ER_BAD_FIELD_ERROR' });
             const entry = TOKEN_RECORDS.find(([raw]) => hashToken(raw) === params[0]);
@@ -340,10 +344,17 @@ test('list links use configured public base, encode keys, escape labels and expo
 });
 
 test('list links use trusted forwarded public authority when PUBLIC_BASE_URL is absent', async t => {
-    const { base } = await startApp(t, { config: { ...CONFIG, publicBaseUrl: '' } });
+    const { base } = await startApp(t, { config: { ...CONFIG, publicBaseUrl: '', publicHosts: 'cdn.example:8443' } });
     const response = await fetch(`${base}/images`, { headers: { ...auth(), 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'cdn.example:8443' } });
     const row = (await response.json()).data[0];
     assert.equal(row.links.url, 'https://cdn.example:8443/img/alice.avif');
+});
+
+test('image list rejects unlisted forwarded authorities when no fixed public base exists', async t => {
+    const { base } = await startApp(t, { config: { ...CONFIG, publicBaseUrl: '', publicHosts: 'cdn.example:8443' } });
+    const response = await fetch(`${base}/images`, { headers: { ...auth(), 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'attacker.example' } });
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: '查询失败' });
 });
 
 test('manual admin backup copies display and every variant to the uploader directory on all mounts', async t => {
@@ -374,7 +385,7 @@ test('owner write token can back up public objects and fallback downloads use ma
     const body = await response.json();
     assert.equal(body.results[0].status, 'success');
     assert.deepEqual(external.copies.map(copy => copy.path), ['/backup/public/alice.avif', '/backup/public/alice.thumb.webp', '/backup/public/alice.jxl', '/backup/public/alice.live.mp4']);
-    assert.deepEqual(external.tokens[0][1], CONFIG.defaultAlist);
+    assert.deepEqual(external.tokens[0][1], {});
     assert.ok(external.downloads.every(item => item.request.headers.Authorization === 'main-token'));
 });
 
@@ -409,6 +420,18 @@ test('manual backup missing mounts, authentication and real database failures re
         assert.equal(response.status, status);
         assert.equal(h.external.copies.length, 0);
     }
+});
+
+test('manual backup errors and stored legacy status records cannot disclose signed URLs or credentials', async t => {
+    const { base, db } = await startApp(t, { uploadFailure: true });
+    const response = await fetch(`${base}/images/alice.avif/backup`, { method: 'POST', headers: auth() });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.results[0].message, '对象备份上传失败');
+    db.mounts[0].error_msg = 'https://signed.example/file?secret=token';
+    const status = await fetch(`${base}/images/alice.avif/backups`, { headers: auth() });
+    assert.equal(status.status, 200);
+    assert.equal((await status.json()).data[0].error_msg, '备份失败，请检查存储配置');
 });
 
 test('user management rejects every API token method before any user-table query', async t => {
