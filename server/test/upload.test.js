@@ -342,6 +342,8 @@ test('invalid JSON, missing image, unknown fields and duplicate fields are rejec
         [{ thumb: webp }, {}], [{ image: jpeg, unknown: jpeg }, {}],
         [[['image', jpeg], ['image', jpeg]], {}],
         [{ image: jpeg }, { mount_key: { invalid: true } }],
+        [{ image: jpeg }, { 'meta[999999999]': '1' }],
+        [{ image: jpeg }, { 'meta[nested][deeper]': '1' }],
     ]) {
         const { status } = await h.upload(parts, fields);
         assert.equal(status, 400);

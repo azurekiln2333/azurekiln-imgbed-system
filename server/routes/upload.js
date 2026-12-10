@@ -257,7 +257,7 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
     const rateLimit = createUploadRateLimiter(deps.rateLimit);
     const multipart = multer({
         storage: createBoundedStorage(deps.uploadDir || 'uploads/', deps.maxRequestSize || MAX_REQUEST_SIZE),
-        limits: { fileSize: MAX_FILE_SIZE, files: 4, fields: 8, parts: 12, fieldSize: MAX_META_SIZE, fieldNameSize: 64, arrayIndex: 16 },
+        limits: { fileSize: MAX_FILE_SIZE, files: 4, fields: 8, parts: 12, fieldSize: MAX_META_SIZE, fieldNameSize: 64, fieldNestingDepth: 0, fieldArrayIndexLimit: 0 },
     }).fields(PART_NAMES.map(name => ({ name, maxCount: 1 })));
 
     router.post('/upload', authMiddleware, requireScope('upload'), rateLimit, admitUpload, (req, res, next) => {
@@ -296,6 +296,9 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
             const baseUrl = resolveBaseUrl(req, CONFIG);
             const meta = parseMeta(req.body?.meta);
             const parts = await readParts(req);
+            // On tmpfs the files and Buffers otherwise double peak memory while
+            // queued encoders run. Background uploads only need the Buffers.
+            await cleanupFiles(req);
             const clientProcessed = meta.client_processed === true;
             const isPrivate = req.body.is_private === '1';
             const userId = req.user.id;

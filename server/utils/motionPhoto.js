@@ -41,8 +41,15 @@ function xmlValue(text, name) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const attribute = text.match(new RegExp(`\\b${escaped}\\s*=\\s*["']([^"']*)["']`));
     if (attribute) return attribute[1].trim();
-    const element = text.match(new RegExp(`<${escaped}\\b[^>]*>\\s*([^<]*)\\s*</${escaped}\\s*>`));
-    return element ? element[1].trim() : null;
+    let start = text.indexOf(`<${name}`);
+    if (start < 0 || (text[start + name.length + 1] && !/[\s>]/.test(text[start + name.length + 1]))) return null;
+    start = text.indexOf('>', start + name.length + 1);
+    if (start < 0) return null;
+    const end = text.indexOf('<', start + 1);
+    if (end < 0 || !text.startsWith(`</${name}`, end)) return null;
+    const closing = text.indexOf('>', end + name.length + 2);
+    if (closing < 0 || text.slice(end + name.length + 2, closing).trim()) return null;
+    return text.slice(start + 1, end).trim();
 }
 
 function integer(value) {

@@ -20,7 +20,23 @@ RUN apt-get update \
     && rm -f /etc/nginx/sites-enabled/default /etc/nginx/sites-available/default \
     && ln -sf /dev/stdout /var/log/nginx/access.log \
     && ln -sf /dev/stderr /var/log/nginx/error.log \
-    && sed -i '/^user /d; s@pid /run/nginx.pid;@pid /tmp/nginx.pid;@' /etc/nginx/nginx.conf
+    && printf '%s\n' \
+        'worker_processes 2;' \
+        'pid /tmp/nginx.pid;' \
+        'error_log /dev/stderr warn;' \
+        'events { worker_connections 512; }' \
+        'http {' \
+        '    include /etc/nginx/mime.types;' \
+        '    default_type application/octet-stream;' \
+        '    access_log /dev/stdout;' \
+        '    sendfile on;' \
+        '    client_body_temp_path /tmp/nginx-client;' \
+        '    proxy_temp_path /tmp/nginx-proxy;' \
+        '    fastcgi_temp_path /tmp/nginx-fastcgi;' \
+        '    uwsgi_temp_path /tmp/nginx-uwsgi;' \
+        '    scgi_temp_path /tmp/nginx-scgi;' \
+        '    include /etc/nginx/conf.d/*.conf;' \
+        '}' > /etc/nginx/nginx.conf
 
 WORKDIR /app/server
 ENV NODE_ENV=production \
