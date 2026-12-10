@@ -92,6 +92,18 @@ test('resource and bounds guards reject oversized metadata and incomplete still 
   assert.equal(detectMotionPhoto(forged), null)
 })
 
+test('JPEG EOI bytes embedded inside APP1 cannot authorize a forged video split', () => {
+  const clip = video()
+  const spoof = Buffer.from('GCamera:MicroVideo="1" GCamera:MicroVideoOffset="64"\xff\xd9', 'latin1')
+  const metadata = Buffer.concat([XMP_HEADER, spoof, clip])
+  const header = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0, 0])
+  header.writeUInt16BE(metadata.length + 2, 4)
+  const input = Buffer.concat([header, metadata, Buffer.from([0xff, 0xda, 0, 2, 0x11, 0xff, 0xd9])])
+  assert.equal(detectMotionPhoto(input), null)
+  const unclosed = Buffer.concat([jpeg('GCamera:MotionPhoto="1"' + '<GCamera:MicroVideoOffset>'.repeat(1000)), clip])
+  assert.equal(detectMotionPhoto(unclosed), null)
+})
+
 test('byteOffset views and malformed JPEG/XMP are safe', () => {
   const source = legacy()
   const padded = Buffer.concat([Buffer.alloc(9), source, Buffer.alloc(3)])

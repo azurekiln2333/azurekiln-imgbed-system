@@ -5,6 +5,31 @@ const SEARCH_RADIUS = 64 * 1024
 const MAX_XMP_BYTES = 1024 * 1024
 const MAX_XMP_SEGMENTS = 256
 
+function jpegEnd(bytes) {
+  let offset = 2
+  let entropy = false
+  while (offset < bytes.length) {
+    if (entropy) {
+      while (offset < bytes.length && bytes[offset] !== 0xff) offset += 1
+      if (offset >= bytes.length) return null
+    }
+    if (bytes[offset++] !== 0xff) return null
+    while (bytes[offset] === 0xff) offset += 1
+    const marker = bytes[offset++]
+    if (marker === undefined) return null
+    if (entropy && (marker === 0 || (marker >= 0xd0 && marker <= 0xd7))) continue
+    if (marker === 0xd9) return offset
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue
+    entropy = false
+    if (offset + 2 > bytes.length) return null
+    const length = (bytes[offset] << 8) | bytes[offset + 1]
+    if (length < 2 || length > bytes.length - offset) return null
+    offset += length
+    if (marker === 0xda) entropy = true
+  }
+  return null
+}
+
 function textAt(bytes, start, end) {
   let text = ''
   for (let i = start; i < end; i += 8192) text += String.fromCharCode(...bytes.subarray(i, Math.min(i + 8192, end)))
@@ -49,11 +74,33 @@ function xmpSegments(bytes) {
 }
 
 function xmlValue(text, name) {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const attribute = text.match(new RegExp(`\\b${escaped}\\s*=\\s*["']([^"']*)["']`))
-  if (attribute) return attribute[1].trim()
-  const element = text.match(new RegExp(`<${escaped}\\b[^>]*>\\s*([^<]*)\\s*</${escaped}\\s*>`))
-  return element ? element[1].trim() : null
+  let cursor = 0
+  // The namespace/name is a fixed internal constant. Index scanning avoids
+  // quadratic regex retries on thousands of unterminated XML elements.
+  while (cursor < text.length) {
+    const start = text.indexOf(name, cursor)
+    if (start < 0) break
+    cursor = start + name.length
+    if (start > 0 && /[\w:.-]/.test(text[start - 1])) continue
+    while (/\s/.test(text[cursor] || '') && cursor < text.length) cursor += 1
+    if (text[cursor] !== '=') continue
+    cursor += 1
+    while (/\s/.test(text[cursor] || '') && cursor < text.length) cursor += 1
+    const quote = text[cursor]
+    if (quote !== '"' && quote !== "'") continue
+    const end = text.indexOf(quote, cursor + 1)
+    if (end < 0) return null
+    return text.slice(cursor + 1, end).trim()
+  }
+  const start = text.indexOf(`<${name}`)
+  if (start < 0 || !/[\s>]/.test(text[start + name.length + 1] || '')) return null
+  const content = text.indexOf('>', start + name.length + 1)
+  if (content < 0) return null
+  const end = text.indexOf('<', content + 1)
+  if (end < 0 || !text.startsWith(`</${name}`, end)) return null
+  const closing = text.indexOf('>', end + name.length + 2)
+  if (closing < 0 || text.slice(end + name.length + 2, closing).trim()) return null
+  return text.slice(content + 1, end).trim()
 }
 
 function integer(value) {
@@ -83,10 +130,17 @@ function directoryVideo(text, fileLength) {
     const length = integer(xmlValue(entry, 'Item:Length'))
     const rawPadding = xmlValue(entry, 'Item:Padding')
     const padding = rawPadding === null ? 0 : integer(rawPadding)
-    if (length === null || length > fileLength || padding === null || padding > fileLength) return null
+    if (length === null || length > fileLength || padding === null || padding > fileLength
+      || (items.length > 0 && length <= 0)) return null
     items.push({ semantic: xmlValue(entry, 'Item:Semantic'), length, padding })
   }
-  if (items.length < 2 || items[0].semantic !== 'Primary') return null
+  if (items.length < 2 || items[0].semantic !== 'Primary'
+    || items.filter(item => item.semantic === 'MotionPhoto').length !== 1) return null
+  let secondarySize = 0
+  for (let i = 1; i < items.length; i += 1) {
+    secondarySize += items[i].length + items[i - 1].padding
+    if (items[i].semantic === 'Primary' || secondarySize > fileLength - 3) return null
+  }
   let end = fileLength
   for (let i = items.length - 1; i > 0; i -= 1) {
     const item = items[i]
@@ -100,7 +154,7 @@ function directoryVideo(text, fileLength) {
   return null
 }
 
-function validVideo(bytes, candidate) {
+function validVideo(bytes, candidate, stillEnd) {
   if (!Number.isSafeInteger(candidate.videoOffset) || !Number.isSafeInteger(candidate.videoLength)
     || candidate.videoOffset < 3 || candidate.videoLength < 16
     || candidate.videoOffset > bytes.length - candidate.videoLength) return null
@@ -117,12 +171,7 @@ function validVideo(bytes, candidate) {
     if (!found) return null
   }
   const stillLength = candidate.source === 'samsung_sef' ? candidate.stillLength : offset
-  if (!Number.isSafeInteger(stillLength) || stillLength < 3 || stillLength > offset || end <= offset) return null
-  let hasEoi = false
-  for (let i = stillLength - 2; i >= 2; i -= 1) {
-    if (bytes[i] === 0xff && bytes[i + 1] === 0xd9) { hasEoi = true; break }
-  }
-  if (!hasEoi) return null
+  if (!Number.isSafeInteger(stillLength) || stillLength < stillEnd || stillLength > offset || end <= offset) return null
   return {
     source: candidate.source,
     videoOffset: offset,
@@ -136,6 +185,8 @@ function validVideo(bytes, candidate) {
 export function detectMotionPhoto(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 3 || bytes.length > MAX_FILE_BYTES
     || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return null
+  const stillEnd = jpegEnd(bytes)
+  if (stillEnd === null) return null
 
   for (const { text } of xmpSegments(bytes)) {
     const motion = ['GCamera:MotionPhoto', 'Camera:MotionPhoto', 'GCamera:MicroVideo']
@@ -147,7 +198,7 @@ export function detectMotionPhoto(bytes) {
       if (length && length < bytes.length) candidate = { videoOffset: bytes.length - length, videoLength: length }
     }
     if (candidate) {
-      const info = validVideo(bytes, { ...candidate, source: 'android_xmp' })
+      const info = validVideo(bytes, { ...candidate, source: 'android_xmp' }, stillEnd)
       if (info) return info
     }
   }
@@ -165,7 +216,7 @@ export function detectMotionPhoto(bytes) {
     if (view.getUint16(marker - 8, true) === 0 && view.getUint16(marker - 6, true) === 0x0a30
       && view.getUint32(marker - 4, true) === 'MotionPhoto_Data'.length) stillLength -= 8
   }
-  return validVideo(bytes, { source: 'samsung_sef', videoOffset, videoLength: end - videoOffset, stillLength })
+  return validVideo(bytes, { source: 'samsung_sef', videoOffset, videoLength: end - videoOffset, stillLength }, stillEnd)
 }
 
 export function splitMotionPhoto(bytes) {
