@@ -149,8 +149,14 @@ test('archive JPEG uses lossless cjxl defaults; PNG/GIF explicitly use distance 
                 assert.equal(binary, 'cjxl');
                 directory = path.dirname(args[0]);
                 assert.deepEqual(await fs.readFile(args[0]), source);
-                assert.deepEqual(args.slice(2), format === 'jpeg' ? [] : ['-d', '0']);
+                assert.deepEqual(args.slice(2), format === 'jpeg' ? ['--num_threads=1'] : ['--num_threads=1', '-d', '0']);
                 assert.equal(options.timeout, 60000);
+                assert.equal(options.killSignal, 'SIGKILL');
+                assert.equal(options.shell, false);
+                if (process.platform !== 'win32') {
+                    assert.equal((await fs.stat(directory)).mode & 0o777, 0o700);
+                    assert.equal((await fs.stat(args[0])).mode & 0o777, 0o600);
+                }
                 await fs.writeFile(args[1], Buffer.from([0xff, 0x0a, 1, 2]));
             },
         });
@@ -182,4 +188,89 @@ test('missing/failing cjxl and invalid output preserve originals and clean temp 
     });
     assert.equal(other.ext, '.orig.avif');
     assert.equal(other.buffer, buffer);
+});
+
+test('all sharp inputs enforce pixel limits and per-pipeline native deadlines', async () => {
+    const mock = sharpMock();
+    const deadlines = [];
+    const sharp = (...args) => {
+        const pipeline = mock.sharp(...args);
+        pipeline.timeout = value => { deadlines.push(value); return pipeline; };
+        return pipeline;
+    };
+    await transcodeForServer(Buffer.alloc(100), jpeg, policy, { sharp });
+    assert.deepEqual(deadlines, [{ seconds: 60 }, { seconds: 60 }, { seconds: 60 }]);
+    assert.equal(mock.calls.length, 3);
+    for (const steps of mock.calls) {
+        assert.equal(steps[0][1].limitInputPixels, 60000000);
+        assert.equal(steps[0][1].animated, false);
+    }
+});
+
+test('malicious dimensions stop before encoding and metadata deadline destroys the pipeline', async () => {
+    let encodes = 0;
+    const oversized = await transcodeForServer(Buffer.alloc(100), jpeg, policy, { sharp: () => ({
+        metadata: async () => ({ width: 100000, height: 100000 }),
+        rotate: () => { encodes += 1; },
+    }) });
+    assert.deepEqual(oversized.warnings, ['server_transcode_failed']);
+    assert.equal(encodes, 0);
+    let destroyed = false;
+    const timed = await transcodeForServer(Buffer.alloc(100), jpeg, policy, { timeoutMs: 10, sharp: () => ({
+        metadata: () => new Promise(() => {}), destroy: () => { destroyed = true; },
+    }) });
+    assert.equal(destroyed, true);
+    assert.deepEqual(timed.warnings, ['server_transcode_failed']);
+    assert.equal((await transcodeForServer(Buffer.alloc(100), jpeg, policy, sharpMock())).display.format, 'avif');
+});
+
+test('encoder queue is bounded under a burst of large pending buffers', async () => {
+    const mock = sharpMock({ delay: true });
+    const results = await Promise.all(Array.from({ length: 8 }, () => transcodeForServer(Buffer.alloc(100), jpeg, policy, mock)));
+    assert.equal(results.filter(result => result.warnings.includes('server_transcode_busy')).length, 4);
+    assert.equal(mock.maxActive(), 1);
+});
+
+test('archive is serial, names are fixed and oversized/symlink outputs cannot be read', async () => {
+    const source = Buffer.from('original');
+    for (const mode of ['oversize', 'symlink', 'fail']) {
+        if (mode === 'symlink' && process.platform === 'win32') continue;
+        let directory;
+        const result = await makeArchive(source, { ...jpeg, ext: '/../../hostile.jpg' }, {
+            runCjxl: async (_binary, args) => {
+                directory = path.dirname(args[0]);
+                assert.equal(path.basename(args[0]), 'input.jpg');
+                if (mode === 'fail') throw new Error('timed out');
+                if (mode === 'symlink') await fs.symlink(args[0], args[1]);
+                else {
+                    const output = await fs.open(args[1], 'w');
+                    await output.truncate(50 * 1024 * 1024 + 1);
+                    await output.close();
+                }
+            },
+        });
+        assert.equal(result.buffer, source);
+        assert.deepEqual(result.warnings, ['archive_stored_original']);
+        await assert.rejects(fs.access(directory), { code: 'ENOENT' });
+    }
+    let active = 0;
+    let maxActive = 0;
+    const runner = async (_binary, args) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        await fs.writeFile(args[1], Buffer.from([0xff, 0x0a]));
+        active -= 1;
+    };
+    await Promise.all(Array.from({ length: 3 }, () => makeArchive(source, jpeg, { runCjxl: runner })));
+    assert.equal(maxActive, 1);
+});
+
+test('production archive preflight refuses decompression bombs before cjxl', async () => {
+    // Deliberately invalid compressed data; isolated sharp fails before any
+    // external encoder is invoked and the original remains available.
+    const buffer = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const result = await makeArchive(buffer, jpeg);
+    assert.equal(result.buffer, buffer);
+    assert.deepEqual(result.warnings, ['archive_stored_original']);
 });

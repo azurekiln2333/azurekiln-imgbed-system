@@ -141,3 +141,43 @@ test('recognition only reads valid APP1 XMP segments before SOS', () => {
     malformed.writeUInt16BE(1, 4);
     assert.equal(detectMotionPhoto(Buffer.concat([malformed, video])), null);
 });
+
+test('malicious directory lengths/paddings reject the whole directory without dropping Primary', () => {
+    const build = (length, padding = '0') => Buffer.concat([jpeg(`GCamera:MotionPhoto="1"<Container:Directory>
+      <Container:Item Item:Semantic="Primary" Item:Length="0" Item:Padding="${padding}"/>
+      <Container:Item Item:Semantic="MotionPhoto" Item:Length="${length}"/>
+    </Container:Directory>`), video]);
+    assert.deepEqual(splitMotionPhoto(build(String(video.length))).video, video);
+    for (const length of ['-1', '0', 'NaN', '9007199254740993', '9999999999999999999999999']) {
+        assert.equal(detectMotionPhoto(build(length)), null);
+    }
+    for (const padding of ['-1', 'NaN', '9007199254740993', '99999999']) {
+        assert.equal(detectMotionPhoto(build(String(video.length), padding)), null);
+    }
+});
+
+test('ftyp hidden inside APP1 before JPEG EOI is never treated as a video trailer', () => {
+    const xmp = Buffer.concat([Buffer.from('http://ns.adobe.com/xap/1.0/\0GCamera:MicroVideo="1" GCamera:MicroVideoOffset="64"'), video]);
+    const header = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0, 0]);
+    header.writeUInt16BE(xmp.length + 2, 4);
+    assert.equal(detectMotionPhoto(Buffer.concat([header, xmp, Buffer.from([0xff, 0xda, 0, 2, 0xff, 0xd9])])), null);
+});
+
+test('bounded XML parsing handles unclosed items and excessive segments safely', () => {
+    const malformed = '<Container:Item '.repeat(2000);
+    assert.equal(detectMotionPhoto(Buffer.concat([jpeg(`GCamera:MotionPhoto="1"${malformed}`), video])), null);
+    const segment = jpeg('x'.repeat(60000)).subarray(2, -7);
+    const source = Buffer.concat([Buffer.from([0xff, 0xd8]), ...Array(20).fill(segment), Buffer.from([0xff, 0xda, 0, 2, 0xff, 0xd9]), video]);
+    assert.equal(detectMotionPhoto(source), null);
+});
+
+test('offset/length validation is safe on truncated buffers and Uint8Array subviews', () => {
+    const source = legacy();
+    for (let length = 0; length < source.length; length += 1) {
+        assert.doesNotThrow(() => detectMotionPhoto(source.subarray(0, length)));
+    }
+    const surrounded = Buffer.concat([Buffer.from('prefix'), source, Buffer.from('suffix')]);
+    assert.deepEqual(detectMotionPhoto(surrounded.subarray(6, 6 + source.length)), detectMotionPhoto(source));
+    const oversized = legacy({ offset: 9007199254740991 });
+    assert.equal(detectMotionPhoto(oversized), null);
+});

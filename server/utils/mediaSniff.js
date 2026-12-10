@@ -36,7 +36,10 @@ function sniff(input) {
     if (buffer.length >= 12 && buffer.toString('latin1', 4, 8) === 'ftyp') {
         const brands = new Set([buffer.toString('latin1', 8, 12)]);
         const boxSize = buffer.readUInt32BE(0);
-        const end = boxSize === 0 ? buffer.length : Math.min(boxSize, buffer.length);
+        // ftyp needs the major brand and minor version. Reject truncated,
+        // extended/overflowing and unbounded boxes rather than scanning payload.
+        if (boxSize < 16 || boxSize > buffer.length || boxSize > 64 * 1024 || boxSize % 4 !== 0) return { ...UNKNOWN };
+        const end = boxSize;
         // Bytes 12–15 contain the minor version, not a compatible brand. Never
         // scan subsequent boxes or the video payload for image brand strings.
         for (let offset = 16; offset + 4 <= end; offset += 4) {
@@ -48,11 +51,21 @@ function sniff(input) {
         if ([...brands].some(brand => MP4_BRANDS.has(brand))) return media('video', 'mp4', 'video/mp4');
     }
 
-    const text = buffer.toString('utf8').replace(/^\uFEFF/, '').trimStart();
-    if (/^<svg(?:\s|\/?>)/i.test(text)
-        || (/^<\?xml\b/i.test(text) && /<svg(?:\s|\/?>)/i.test(text))) {
-        return media('image', 'svg', 'image/svg+xml');
+    // Only inspect a bounded XML prefix. A random 50MB binary must not cause a
+    // second full-size string allocation, and an HTML/XML polyglot must not be
+    // accepted merely because it contains a nested <svg> later in the file.
+    let text = buffer.subarray(0, 64 * 1024).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+    if (/^<\?xml\s/i.test(text)) {
+        const end = text.indexOf('?>');
+        if (end < 0) return { ...UNKNOWN };
+        text = text.slice(end + 2).trimStart();
     }
+    while (text.startsWith('<!--')) {
+        const end = text.indexOf('-->');
+        if (end < 0) return { ...UNKNOWN };
+        text = text.slice(end + 3).trimStart();
+    }
+    if (/^<svg(?:\s|\/?>)/.test(text)) return media('image', 'svg', 'image/svg+xml');
 
     return { ...UNKNOWN };
 }

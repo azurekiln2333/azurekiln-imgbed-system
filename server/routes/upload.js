@@ -2,6 +2,10 @@ const { Router } = require('express');
 const multer = require('multer');
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
+const path = require('node:path');
+const { Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 const alist = require('../utils/alist');
 const { getCompressionPolicy } = require('../utils/settings');
 const { sniff } = require('../utils/mediaSniff');
@@ -12,10 +16,73 @@ const { resolveBaseUrl, buildImageLinks } = require('../utils/publicUrl');
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
 const MAX_THUMB_SIZE = 2 * 1024 * 1024;
+const MAX_REQUEST_SIZE = 160 * 1024 * 1024;
+const MAX_META_SIZE = 16 * 1024;
 const PART_NAMES = ['image', 'thumb', 'original', 'live_video'];
+const activeUsers = new Map();
+let activeUploads = 0;
+
+function boundedSetting(value, fallback, min, max) {
+    const number = Number(value);
+    return Number.isSafeInteger(number) && number >= min && number <= max ? number : fallback;
+}
+
+function createUploadRateLimiter(options = {}) {
+    const max = boundedSetting(options.max ?? process.env.UPLOAD_RATE_LIMIT, 60, 1, 10000);
+    const ipMax = boundedSetting(options.ipMax ?? process.env.UPLOAD_IP_RATE_LIMIT, 120, 1, 20000);
+    const windowMs = boundedSetting(options.windowMs ?? process.env.UPLOAD_RATE_WINDOW_MS, 60000, 1000, 3600000);
+    const now = options.now || Date.now;
+    const buckets = new Map();
+    return (req, res, next) => {
+        const time = now();
+        for (const [key, entry] of buckets) if (entry.resetAt <= time) buckets.delete(key);
+        const keys = [[`user:${req.user.id}`, max], [`ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`, ipMax]];
+        for (const [key, limit] of keys) {
+            let bucket = buckets.get(key);
+            if (!bucket) {
+                if (buckets.size >= 10000) {
+                    res.setHeader('Retry-After', String(Math.ceil(windowMs / 1000)));
+                    return res.status(429).json({ error: '上传请求过于频繁，请稍后再试', code: 'upload_rate_limited' });
+                }
+                bucket = { resetAt: time + windowMs, count: 0 };
+                buckets.set(key, bucket);
+            }
+            bucket.count += 1;
+            if (bucket.count > limit) {
+                res.setHeader('Retry-After', String(Math.max(1, Math.ceil((bucket.resetAt - time) / 1000))));
+                return res.status(429).json({ error: '上传请求过于频繁，请稍后再试', code: 'upload_rate_limited' });
+            }
+        }
+        return next();
+    };
+}
+
+function admitUpload(req, res, next) {
+    const user = req.user.id;
+    if (activeUploads >= 4 || (activeUsers.get(user) || 0) >= 2) {
+        res.setHeader('Retry-After', '5');
+        return res.status(503).json({ error: '上传处理繁忙，请稍后重试', code: 'upload_busy' });
+    }
+    activeUploads += 1;
+    activeUsers.set(user, (activeUsers.get(user) || 0) + 1);
+    let released = false;
+    req.releaseUpload = () => {
+        if (released) return;
+        released = true;
+        activeUploads -= 1;
+        const count = activeUsers.get(user) - 1;
+        if (count) activeUsers.set(user, count);
+        else activeUsers.delete(user);
+    };
+    // Connection loss during reception must not leak an admission slot. During
+    // encoding/background work the slot stays held until buffers are released.
+    const aborted = () => { if (!req.uploadProcessing) req.releaseUpload(); };
+    req.once('aborted', aborted);
+    next();
+}
 
 function requestError(message, status = 400) {
-    return Object.assign(new Error(message), { status });
+    return Object.assign(new Error(message), { status, uploadRequestError: true });
 }
 
 function isSchemaError(err) {
@@ -30,15 +97,59 @@ function schemaWarning(warnings) {
 async function cleanupFiles(req) {
     const files = Object.values(req.files || {}).flat();
     await Promise.all(files.map(file => fs.unlink(file.path).catch(err => {
-        if (err.code !== 'ENOENT') console.warn('[Upload] 清理临时文件失败:', err.message);
+        if (err.code !== 'ENOENT') console.warn('[Upload] 清理临时文件失败');
     })));
+}
+
+function sanitizeOriginalName(value) {
+    const cleaned = String(value || 'image')
+        .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '_')
+        .replace(/[\\/]/g, '_')
+        .trim()
+        .slice(0, 255);
+    return cleaned || 'image';
 }
 
 function parseMeta(raw) {
     if (raw === undefined) return {};
+    if (typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > MAX_META_SIZE) {
+        throw requestError('meta 不能超过 16KB', 413);
+    }
     try {
-        const meta = JSON.parse(raw);
-        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('invalid meta');
+        const input = JSON.parse(raw);
+        if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('invalid meta');
+        const meta = {};
+        for (const key of ['client_processed', 'is_live', 'archive_requested']) {
+            if (input[key] !== undefined) {
+                if (typeof input[key] !== 'boolean') throw new Error(key);
+                meta[key] = input[key];
+            }
+        }
+        for (const key of ['original_name', 'original_mime', 'display_format']) {
+            if (input[key] !== undefined) {
+                if (typeof input[key] !== 'string' || input[key].length > 255 || /[\u0000-\u001f\u007f-\u009f]/.test(input[key])) throw new Error(key);
+                meta[key] = input[key];
+            }
+        }
+        if (input.live_source !== undefined) {
+            if (![null, 'android_xmp', 'samsung_sef'].includes(input.live_source)) throw new Error('live_source');
+            meta.live_source = input.live_source;
+        }
+        if (input.display_format !== undefined && !['jpeg', 'png', 'gif', 'webp', 'avif', 'heic', 'heif', 'jxl', 'svg', 'bmp'].includes(input.display_format)) throw new Error('display_format');
+        if (input.original_mime !== undefined && !/^(?:image\/[a-z0-9.+-]+|application\/octet-stream)?$/i.test(input.original_mime)) throw new Error('original_mime');
+        for (const key of ['original_size', 'width', 'height']) {
+            const value = input[key];
+            if (value === undefined) continue;
+            if (key !== 'original_size' && value === null) { meta[key] = null; continue; }
+            const max = key === 'original_size' ? MAX_FILE_SIZE : 0xffffffff;
+            if (!Number.isSafeInteger(value) || value < 0 || value > max) throw new Error(key);
+            meta[key] = value;
+        }
+        if (input.warnings !== undefined) {
+            if (!Array.isArray(input.warnings) || input.warnings.length > 32
+                || input.warnings.some(item => typeof item !== 'string' || !/^[a-z0-9_]{1,100}$/.test(item))) throw new Error('warnings');
+            meta.warnings = input.warnings;
+        }
         return meta;
     } catch {
         throw requestError('meta 必须是有效的 JSON 对象');
@@ -95,39 +206,104 @@ function providerFor(mount) {
     };
 }
 
+function createBoundedStorage(uploadDir, maxRequestSize = MAX_REQUEST_SIZE) {
+    return {
+        _handleFile(req, file, callback) {
+            const filename = crypto.randomBytes(16).toString('hex');
+            const target = path.join(uploadDir, filename);
+            let size = 0;
+            req._uploadBytes = req._uploadBytes || 0;
+            const limiter = new Transform({
+                transform(chunk, encoding, done) {
+                    size += chunk.length;
+                    req._uploadBytes += chunk.length;
+                    if (file.fieldname === 'thumb' && size > MAX_THUMB_SIZE) {
+                        done(requestError('缩略图不能超过 2MB'));
+                    } else if (req._uploadBytes > maxRequestSize) {
+                        const err = requestError('单次上传请求不能超过 160MB', 413);
+                        err.code = 'LIMIT_REQUEST_SIZE';
+                        done(err);
+                    } else done(null, chunk);
+                },
+            });
+            let output;
+            const aborted = () => { file.stream.destroy(new Error('上传已中断')); output?.destroy(); };
+            req.once('aborted', aborted);
+            fs.mkdir(uploadDir, { recursive: true, mode: 0o700 }).then(() => {
+                if (req.aborted) throw new Error('上传已中断');
+                output = fsSync.createWriteStream(target, { flags: 'wx', mode: 0o600 });
+                return pipeline(file.stream, limiter, output);
+            }).then(() => {
+                req.removeListener('aborted', aborted);
+                callback(null, { destination: uploadDir, filename, path: target, size });
+            }).catch(async err => {
+                req.removeListener('aborted', aborted);
+                await fs.unlink(target).catch(() => {});
+                callback(err);
+            });
+        },
+        _removeFile(_req, file, callback) {
+            fs.unlink(file.path).then(() => callback(null), err => callback(err.code === 'ENOENT' ? null : err));
+        },
+    };
+}
+
 function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
     const router = Router();
     const storage = deps.alist || alist;
     const encoder = deps.transcode || transcode;
     const loadPolicy = deps.getCompressionPolicy || getCompressionPolicy;
     const schedule = deps.schedule || (work => setImmediate(work));
+    const rateLimit = createUploadRateLimiter(deps.rateLimit);
     const multipart = multer({
-        dest: deps.uploadDir || 'uploads/',
-        limits: { fileSize: MAX_FILE_SIZE, files: 4, fields: 8, parts: 12, fieldSize: 64 * 1024 },
+        storage: createBoundedStorage(deps.uploadDir || 'uploads/', deps.maxRequestSize || MAX_REQUEST_SIZE),
+        limits: { fileSize: MAX_FILE_SIZE, files: 4, fields: 8, parts: 12, fieldSize: MAX_META_SIZE, fieldNameSize: 64, arrayIndex: 16 },
     }).fields(PART_NAMES.map(name => ({ name, maxCount: 1 })));
 
-    router.post('/upload', authMiddleware, requireScope('upload'), (req, res, next) => {
-        // Multer enforces the 50MB global cap. Validate each part's actual bytes
-        // below rather than trusting browser-provided names or MIME headers.
+    router.post('/upload', authMiddleware, requireScope('upload'), rateLimit, admitUpload, (req, res, next) => {
+        const contentLength = Number(req.headers['content-length']);
+        if (Number.isSafeInteger(contentLength) && contentLength > MAX_REQUEST_SIZE) {
+            req.releaseUpload();
+            return res.status(413).json({ error: '单次上传请求不能超过 160MB' });
+        }
+        req.setTimeout(120000, () => req.destroy());
         multipart(req, res, err => {
-            if (!err) return next();
-            cleanupFiles(req).then(() => {
-                const message = err.code === 'LIMIT_FILE_SIZE' ? '文件不能超过 50MB'
-                    : err.code === 'LIMIT_UNEXPECTED_FILE' ? '上传字段无效或同一字段包含多个文件'
-                        : '上传数据无效或超过限制';
-                console.warn('[Upload] 接收文件失败:', err.message);
-                res.status(400).json({ error: message });
-            });
+            if (err) {
+                return cleanupFiles(req).then(() => {
+                    const message = err.code === 'LIMIT_FILE_SIZE' ? '文件不能超过 50MB'
+                        : err.code === 'LIMIT_REQUEST_SIZE' ? '单次上传请求不能超过 160MB'
+                            : err.code === 'LIMIT_UNEXPECTED_FILE' ? '上传字段无效或同一字段包含多个文件'
+                                : '上传数据无效或超过限制';
+                    const status = err.code === 'LIMIT_REQUEST_SIZE' ? 413 : 400;
+                    req.releaseUpload();
+                    console.warn('[Upload] 接收文件失败');
+                    if (!req.aborted) res.status(status).json({ error: message });
+                });
+            }
+            const totalSize = Object.values(req.files || {}).flat().reduce((sum, file) => sum + file.size, 0);
+            if (totalSize > MAX_REQUEST_SIZE) {
+                return cleanupFiles(req).then(() => {
+                    req.releaseUpload();
+                    res.status(413).json({ error: '单次上传请求不能超过 160MB' });
+                });
+            }
+            req.uploadProcessing = true;
+            return next();
         });
     }, async (req, res) => {
+        let background = false;
         try {
+            const baseUrl = resolveBaseUrl(req, CONFIG);
+            const meta = parseMeta(req.body?.meta);
             const parts = await readParts(req);
-            const meta = parseMeta(req.body.meta);
             const clientProcessed = meta.client_processed === true;
             const isPrivate = req.body.is_private === '1';
             const userId = req.user.id;
             const mountKey = req.body.mount_key;
-            if (mountKey !== undefined && typeof mountKey !== 'string') throw requestError('挂载点参数无效');
+            if (Object.keys(req.body).some(key => !['meta', 'mount_key', 'is_private'].includes(key))) throw requestError('上传字段无效');
+            if (req.body.is_private !== undefined && !['0', '1'].includes(req.body.is_private)) throw requestError('私有目录参数无效');
+            if (!/^[a-zA-Z0-9_-]{1,32}$/.test(String(userId))) throw new Error('用户标识无效');
+            if (mountKey !== undefined && (typeof mountKey !== 'string' || !/^[a-zA-Z0-9_-]{1,32}$/.test(mountKey))) throw requestError('挂载点参数无效');
             const mount = mountKey
                 ? await getMountByKey(db, mountKey, userId)
                 : await getDefaultMount(db, CONFIG, userId);
@@ -153,7 +329,11 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
                     display.buffer = source;
                     isLive = true;
                     processMode = 'server';
-                    if (policy.live.mode === 'keep') live = { buffer: motion.video, sniffed: sniff(motion.video) };
+                    if (policy.live.mode === 'keep') {
+                        const videoType = sniff(motion.video);
+                        if (videoType.kind === 'video' && ['mp4', 'mov'].includes(videoType.format)) live = { buffer: motion.video, sniffed: videoType };
+                        else warnings.push('live_video_invalid');
+                    }
                 }
                 if (policy.api_upload_policy === 'server_transcode') {
                     const result = await encoder.transcodeForServer(source, parts.image.sniffed, policy);
@@ -171,12 +351,13 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
             const hash = crypto.createHash('md5').update(display.buffer).digest('hex');
             const key = `${hash}${displayType.ext}`;
             const uploadPath = objectPath(mount, isPrivate, userId, key);
+            const existing = await existingUpload(db, key, mount, uploadPath, userId);
             // Browser fallback uploads can already be live-stripped even when
             // client_processed is false. Preserve the validated source size.
-            const originalSize = positiveInteger(meta.original_size)
+            const originalSize = positiveInteger(meta.original_size, MAX_FILE_SIZE)
                 || parts.original?.buffer.length || parts.image.buffer.length;
-            const originalName = (clientProcessed && typeof meta.original_name === 'string' && meta.original_name.trim()
-                ? meta.original_name : parts.image.file.originalname).slice(0, 255);
+            const originalName = sanitizeOriginalName(clientProcessed && meta.original_name
+                ? meta.original_name : parts.image.file.originalname);
             let variants = [];
             if (thumb) variants.push({ variant: 'thumb', name: `${hash}.thumb.webp`, mime: 'image/webp', ...thumb });
 
@@ -200,7 +381,7 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
 
             const supportsVariants = await saveImageRecord(db, {
                 key, mount, uploadPath, isPrivate, originalName, originalSize, isLive, processMode,
-                display: { ...display, ...displayType }, userId,
+                display: { ...display, ...displayType }, userId, existing,
             }, warnings);
             if (supportsVariants && variants.length) {
                 variants = await saveVariantRecords(db, key, variants, warnings);
@@ -212,7 +393,7 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
             const urls = { thumb: null, archive: null, live: null };
             for (const variant of variants) urls[variant.variant] = `/img/${key}?variant=${variant.variant}`;
 
-            const links = buildImageLinks(resolveBaseUrl(req, CONFIG), key, variants.map(item => item.variant), originalName);
+            const links = buildImageLinks(baseUrl, key, variants.map(item => item.variant), originalName);
             res.json({
                 success: true, image_key: key, url: `/img/${key}`,
                 direct_url: links.url, links,
@@ -221,15 +402,24 @@ function createUploadRouter(db, CONFIG, authMiddleware, deps = {}) {
                 stored_size: objects.reduce((sum, object) => sum + object.buffer.length, 0),
                 process_mode: processMode, warnings: [...new Set(warnings)],
             });
-            schedule(() => processUploadAsync(db, CONFIG, storage, key, mount, objects, backupMounts, isPrivate, userId)
-                .catch(err => console.error('[Upload] 后台处理错误:', err.message)));
+            background = true;
+            try {
+                schedule(() => processUploadAsync(db, CONFIG, storage, key, mount, objects, backupMounts, isPrivate, userId)
+                    .catch(() => console.error('[Upload] 后台处理错误'))
+                    .finally(req.releaseUpload));
+            } catch (err) {
+                background = false;
+                throw err;
+            }
         } catch (err) {
-            console.error('[Upload] 上传处理失败:', err.message);
-            if (!res.headersSent) res.status(err.status || 500).json({ error: err.status ? err.message : '上传处理失败' });
+            const safe = err.uploadRequestError === true;
+            console.error('[Upload] 上传处理失败');
+            if (!res.headersSent) res.status(safe ? err.status : 500).json({ error: safe ? err.message : '上传处理失败', ...(safe && err.status === 409 ? { code: 'image_conflict' } : {}) });
         } finally {
             // All background transfers use buffers, so files can be removed on
             // every response path, even while AList is offline or very slow.
             await cleanupFiles(req);
+            if (!background) req.releaseUpload();
         }
     });
     return router;
@@ -244,11 +434,11 @@ async function processUploadAsync(db, CONFIG, storage, key, mount, objects, back
             try {
                 await storage.uploadFile(provider.api_host || CONFIG.defaultAlist.url, token, object.uploadPath, object.buffer);
             } catch (err) {
-                console.error(`[Upload] AList 上传失败 ${object.name}:`, err.message);
+                console.error(`[Upload] AList 对象上传失败: ${object.name}`);
             }
         }
     } catch (err) {
-        console.error('[Upload] AList 认证失败:', err.message);
+        console.error('[Upload] AList 认证失败');
     }
     // A primary outage must not prevent independently configured backups.
     for (const backupMount of backupMounts) {
@@ -257,7 +447,7 @@ async function processUploadAsync(db, CONFIG, storage, key, mount, objects, back
 }
 
 async function updateBackup(db, sql, params) {
-    try { await db.query(sql, params); } catch (err) { console.error('[Backup] 更新备份记录失败:', err.message); }
+    try { await db.query(sql, params); } catch { console.error('[Backup] 更新备份记录失败'); }
 }
 
 async function backupObjects(db, CONFIG, storage, key, mount, objects, isPrivate, userId) {
@@ -273,9 +463,9 @@ async function backupObjects(db, CONFIG, storage, key, mount, objects, isPrivate
         try {
             const result = await storage.uploadToBackup(providerFor(mount), CONFIG.defaultAlist,
                 objectPath(mount, isPrivate, userId, object.name), object.buffer);
-            if (!result.success) errors.push(`${object.name}: ${result.message || '上传失败'}`);
-        } catch (err) {
-            errors.push(`${object.name}: ${err.message}`);
+            if (!result.success) errors.push(`${object.name}: 上传失败`);
+        } catch {
+            errors.push(`${object.name}: 上传失败`);
         }
     }
     if (errors.length) {
@@ -322,23 +512,24 @@ async function getBackupMountsForMount(db, mountKey, userId) {
     return mounts;
 }
 
+async function existingUpload(db, key, mount, uploadPath, userId) {
+    const [rows] = await db.query('SELECT id, mount_key, upload_path, uploader_id, status FROM image_images WHERE image_key = ? LIMIT 1', [key]);
+    const row = rows[0];
+    if (row && (row.uploader_id !== userId || Number(row.status) !== 1 || row.mount_key !== mount.mount_key || row.upload_path !== uploadPath)) {
+        throw requestError('图片已存在且不能覆盖，请使用其他图片', 409);
+    }
+    return row || null;
+}
+
 async function saveImageRecord(db, image, warnings) {
-    const { key, mount, uploadPath, isPrivate, originalName, originalSize, isLive, processMode, display, userId } = image;
-    const [existing] = await db.query('SELECT id, mount_key, upload_path FROM image_images WHERE image_key = ? LIMIT 1', [key]);
-    if (existing.length) {
-        // Variants use the display mount's provider when served. Keep legacy
-        // duplicate uploads successful, but never point variants at a different
-        // mount/provider than the existing display record.
-        if (existing[0].mount_key !== mount.mount_key || (existing[0].upload_path && existing[0].upload_path !== uploadPath)) {
-            warnings.push('duplicate_variant_location_mismatch');
-            return false;
-        }
+    const { key, mount, uploadPath, isPrivate, originalName, originalSize, isLive, processMode, display, userId, existing } = image;
+    if (existing) {
         try {
             await db.query(
                 `UPDATE image_images SET original_size = GREATEST(COALESCE(original_size, 0), ?),
                  is_live = GREATEST(is_live, ?), process_mode = ?, width = COALESCE(?, width), height = COALESCE(?, height)
-                 WHERE image_key = ?`,
-                [originalSize, isLive ? 1 : 0, processMode, display.width || null, display.height || null, key]);
+                 WHERE image_key = ? AND uploader_id = ? AND status = 1`,
+                [originalSize, isLive ? 1 : 0, processMode, display.width || null, display.height || null, key, userId]);
             return true;
         } catch (err) {
             if (!isSchemaError(err)) throw err;
@@ -354,11 +545,17 @@ async function saveImageRecord(db, image, warnings) {
             [...params, originalSize, isLive ? 1 : 0, processMode, display.width || null, display.height || null]);
         return true;
     } catch (err) {
+        if (err.code === 'ER_DUP_ENTRY') throw requestError('图片已存在且不能覆盖，请使用其他图片', 409);
         if (!isSchemaError(err)) throw err;
         schemaWarning(warnings);
-        await db.query(
-            `INSERT INTO image_images (image_key, mount_key, upload_path, is_private, original_name, file_size, mime_type, uploader_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, params);
+        try {
+            await db.query(
+                `INSERT INTO image_images (image_key, mount_key, upload_path, is_private, original_name, file_size, mime_type, uploader_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, params);
+        } catch (insertError) {
+            if (insertError.code === 'ER_DUP_ENTRY') throw requestError('图片已存在且不能覆盖，请使用其他图片', 409);
+            throw insertError;
+        }
         return false;
     }
 }
@@ -378,4 +575,4 @@ async function saveVariantRecords(db, key, variants, warnings) {
     }
 }
 
-module.exports = { createUploadRouter };
+module.exports = { createUploadRouter, createUploadRateLimiter };

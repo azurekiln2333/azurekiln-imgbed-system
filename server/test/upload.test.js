@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const express = require('express');
-const { createUploadRouter } = require('../routes/upload');
+const { createUploadRouter, createUploadRateLimiter } = require('../routes/upload');
 const { DEFAULT_COMPRESSION_POLICY } = require('../utils/settings');
 const { splitMotionPhoto } = require('../utils/motionPhoto');
 
@@ -99,6 +99,7 @@ async function harness(t, options = {}) {
         alist: storage, transcode: encoder,
         getCompressionPolicy: async () => mergedPolicy(options.policy),
         uploadDir: directory, schedule: work => tasks.push(work),
+        rateLimit: options.rateLimit, maxRequestSize: options.maxRequestSize,
     }));
     const server = await new Promise(resolve => {
         const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
@@ -126,8 +127,8 @@ async function harness(t, options = {}) {
                 form.append(name, new Blob([buffer], { type: 'application/octet-stream' }), names[name] || `${name}.exe`);
             }
             for (const [name, value] of Object.entries(fields)) form.append(name, typeof value === 'object' ? JSON.stringify(value) : value);
-            const response = await fetch(`http://127.0.0.1:${server.address().port}/api/upload`, { method: 'POST', body: form });
-            return { status: response.status, body: await response.json() };
+            const response = await fetch(`http://127.0.0.1:${server.address().port}/api/upload`, { method: 'POST', body: form, headers: options.headers });
+            return { status: response.status, body: await response.json(), headers: response.headers };
         },
     };
 }
@@ -394,7 +395,7 @@ test('invalid mount and database errors clean files; absent default mount uses c
 test('existing images in the same directory update compression metadata and tolerate old columns', async t => {
     const key = `${md5(avif)}.avif`;
     for (const oldColumns of [false, true]) {
-        const db = mockDb({ oldColumns, existing: [{ id: 1, mount_key: 'main', upload_path: `/main/public/${key}` }] });
+        const db = mockDb({ oldColumns, existing: [{ id: 1, mount_key: 'main', upload_path: `/main/public/${key}`, uploader_id: 'u1', status: 1 }] });
         const h = await harness(t, { db });
         const { status, body } = await h.upload({ image: avif, thumb: webp }, { meta: { client_processed: true, is_live: true } });
         assert.equal(status, 200);
@@ -412,9 +413,141 @@ test('authentication runs before disk upload and existing keys never cross mount
     const existing = [{ id: 1, mount_key: 'other', upload_path: '/other/public/file.jpg' }];
     const conflict = await harness(t, { db: mockDb({ existing }) });
     const { status, body } = await conflict.upload({ image: jpeg, thumb: webp }, { meta: { client_processed: true } });
-    assert.equal(status, 200);
-    assert.ok(body.warnings.includes('duplicate_variant_location_mismatch'));
-    assert.deepEqual(body.variants, { thumb: null, archive: null, live: null });
-    assert.equal(conflict.db.statements.some(item => /INSERT INTO image_variants/.test(item.sql)), false);
+    assert.equal(status, 409);
+    assert.equal(body.code, 'image_conflict');
+    assert.deepEqual(Object.keys(body).sort(), ['code', 'error']);
+    assert.equal(conflict.db.statements.some(item => /INSERT INTO image_variants|UPDATE image_images/.test(item.sql)), false);
+    assert.equal(conflict.tasks.length, 0);
     await conflict.clean();
+});
+
+test('other owners, deleted images and insert races never mutate metadata, variants or backup work', async t => {
+    const key = `${md5(avif)}.avif`;
+    for (const row of [
+        { uploader_id: 'u2', status: 1 }, { uploader_id: 'u1', status: 0 },
+        { uploader_id: 'u2', status: 0 }, { uploader_id: null, status: 1 },
+    ]) {
+        const db = mockDb({ existing: [{ id: 1, mount_key: 'main', upload_path: `/main/public/${key}`, ...row }] });
+        const h = await harness(t, { db });
+        const { status, body } = await h.upload({ image: avif, thumb: webp, original: jpeg }, { meta: { client_processed: true } });
+        assert.equal(status, 409);
+        assert.equal(body.code, 'image_conflict');
+        assert.equal(db.statements.some(item => /INSERT INTO|UPDATE /.test(item.sql)), false);
+        assert.equal(h.archives.length, 0);
+        assert.equal(h.tasks.length, 0);
+        await h.clean();
+    }
+    const db = mockDb();
+    const query = db.query;
+    db.query = async (sql, params) => {
+        if (/INSERT INTO image_images/.test(sql)) throw Object.assign(new Error('duplicate SQL with credentials'), { code: 'ER_DUP_ENTRY' });
+        return query(sql, params);
+    };
+    const h = await harness(t, { db });
+    const result = await h.upload();
+    assert.equal(result.status, 409);
+    assert.equal(JSON.stringify(result.body).includes('SQL'), false);
+    assert.equal(h.tasks.length, 0);
+    await h.clean();
+});
+
+test('metadata shape, range, warning and field validation rejects attacker-controlled values', async t => {
+    const h = await harness(t);
+    for (const meta of [
+        { client_processed: 'true' }, { is_live: 1 }, { archive_requested: [] },
+        { original_size: -1 }, { original_size: 50 * 1024 * 1024 + 1 },
+        { width: 0x100000000 }, { height: 1.2 }, { original_name: 'a\u0000b.jpg' },
+        { original_name: 'x'.repeat(256) }, { original_mime: 'text/html' },
+        { display_format: 'html' }, { live_source: 'anything' },
+        { warnings: ['<script>'] }, { warnings: Array(33).fill('warning') },
+        { warnings: [1] }, { warnings: {} },
+    ]) {
+        const result = await h.upload({ image: avif }, { meta });
+        assert.equal(result.status, 400, JSON.stringify(meta));
+        await h.clean();
+    }
+    assert.equal((await h.upload({ image: avif }, { is_private: 'true' })).status, 400);
+    assert.equal((await h.upload({ image: avif }, { unexpected: '1' })).status, 400);
+    assert.equal((await h.upload({ image: avif }, { meta: ' '.repeat(16 * 1024 + 1) })).status, 400);
+    assert.equal(h.db.statements.some(item => /INSERT INTO image_images/.test(item.sql)), false);
+    await h.clean();
+});
+
+test('nullable browser metadata remains compatible and original names cannot contain paths or controls', async t => {
+    const h = await harness(t);
+    const { status } = await h.upload({ image: avif }, { meta: {
+        client_processed: true, original_name: '../folder\\photo\u202E.jpg',
+        original_mime: 'image/jpeg', display_format: 'avif', width: null, height: null,
+        live_source: null, warnings: [], original_size: 1024,
+        '__proto__': { client_processed: false },
+    } });
+    assert.equal(status, 200);
+    const params = h.db.statements.find(item => /INSERT INTO image_images/.test(item.sql)).params;
+    assert.equal(params[4], '.._folder_photo_.jpg');
+    assert.equal(params[11], null);
+    assert.equal(params[12], null);
+    await h.clean();
+});
+
+test('upload rate limits run before disk work, reset, and return Retry-After', async t => {
+    let clock = 1000;
+    const h = await harness(t, { rateLimit: { max: 1, windowMs: 1000, now: () => clock } });
+    assert.equal((await h.upload({ image: Buffer.from('invalid') })).status, 400);
+    const blocked = await h.upload();
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.body.code, 'upload_rate_limited');
+    assert.equal(blocked.headers.get('retry-after'), '1');
+    assert.equal(h.tasks.length, 0);
+    await h.clean();
+    clock += 1001;
+    assert.equal((await h.upload()).status, 200);
+});
+
+test('IP budgets cannot be bypassed with separate user identities and invalid config does not disable limits', () => {
+    const middleware = createUploadRateLimiter({ max: Number.NaN, ipMax: 1 });
+    let passed = 0;
+    const response = { setHeader() {}, status(value) { this.statusCode = value; return this; }, json(body) { this.body = body; return this; } };
+    middleware({ user: { id: 'one' }, ip: '203.0.113.1' }, response, () => { passed += 1; });
+    middleware({ user: { id: 'two' }, ip: '203.0.113.1' }, response, () => { passed += 1; });
+    assert.equal(passed, 1);
+    assert.equal(response.statusCode, 429);
+});
+
+test('bounded multipart storage rejects aggregate bytes and cleans partial files', async t => {
+    const h = await harness(t, { maxRequestSize: avif.length + webp.length - 1 });
+    const result = await h.upload({ image: avif, thumb: webp });
+    assert.equal(result.status, 413);
+    assert.equal(h.tasks.length, 0);
+    await h.clean();
+});
+
+test('concurrent admission includes queued background storage and releases after completion', async t => {
+    const h = await harness(t);
+    assert.equal((await h.upload()).status, 200);
+    assert.equal((await h.upload()).status, 200);
+    const busy = await h.upload();
+    assert.equal(busy.status, 503);
+    assert.equal(busy.body.code, 'upload_busy');
+    assert.equal(busy.headers.get('retry-after'), '5');
+    await h.flush();
+    assert.equal((await h.upload()).status, 200);
+    await h.clean();
+});
+
+test('invalid public authority and internal errors never leak details or create orphan image rows', async t => {
+    const poisoned = await harness(t, { headers: { Host: 'evil.example' } });
+    assert.equal((await poisoned.upload()).status, 500);
+    assert.equal(poisoned.db.statements.length, 0);
+    await poisoned.clean();
+    const db = mockDb();
+    const query = db.query;
+    db.query = async (sql, params) => {
+        if (/INSERT INTO image_images/.test(sql)) throw Object.assign(new Error('secret database password'), { status: 502 });
+        return query(sql, params);
+    };
+    const h = await harness(t, { db });
+    const result = await h.upload();
+    assert.equal(result.status, 500);
+    assert.deepEqual(result.body, { error: '上传处理失败' });
+    await h.clean();
 });

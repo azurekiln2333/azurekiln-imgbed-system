@@ -1,6 +1,9 @@
 const XMP_HEADER = Buffer.from('http://ns.adobe.com/xap/1.0/\0', 'latin1');
 const FTYP = Buffer.from('ftyp');
 const SEARCH_RADIUS = 64 * 1024;
+const MAX_XMP_BYTES = 1024 * 1024;
+const MAX_XMP_SEGMENTS = 256;
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
 
 function asBuffer(bytes) {
     if (!(bytes instanceof Uint8Array)) return null;
@@ -10,6 +13,7 @@ function asBuffer(bytes) {
 function xmpSegments(buffer) {
     const segments = [];
     let offset = 2;
+    let textBytes = 0;
     while (offset + 1 < buffer.length) {
         if (buffer[offset] !== 0xff) break;
         while (buffer[offset] === 0xff) offset += 1;
@@ -24,6 +28,8 @@ function xmpSegments(buffer) {
         if (marker === 0xe1 && start + XMP_HEADER.length <= end
             && buffer.subarray(start, start + XMP_HEADER.length).equals(XMP_HEADER)) {
             const textStart = start + XMP_HEADER.length;
+            textBytes += end - textStart;
+            if (textBytes > MAX_XMP_BYTES || segments.length >= MAX_XMP_SEGMENTS) return [];
             segments.push({ start: textStart, end, text: buffer.toString('latin1', textStart, end) });
         }
         offset = end;
@@ -46,28 +52,47 @@ function integer(value) {
 }
 
 function directoryVideo(text, fileLength) {
-    let entries = text.match(/<Container:Item\b[^>]*\/>|<Container:Item\b[^>]*>[\s\S]*?<\/Container:Item\s*>/g) || [];
-    if (!entries.length) {
-        entries = text.match(/<rdf:li\b[^>]*\/>|<rdf:li\b[^>]*>[\s\S]*?<\/rdf:li\s*>/g) || [];
+    const items = [];
+    const tag = text.includes('<Container:Item') ? 'Container:Item' : 'rdf:li';
+    let cursor = 0;
+    for (;;) {
+        const start = text.indexOf(`<${tag}`, cursor);
+        if (start < 0) break;
+        const boundary = text[start + tag.length + 1];
+        if (boundary && !/[\s/>]/.test(boundary)) { cursor = start + tag.length + 1; continue; }
+        const close = text.indexOf('>', start + tag.length + 1);
+        if (close < 0 || close - start > 4096 || items.length >= 256) return null;
+        let entry = text.slice(start, close + 1);
+        cursor = close + 1;
+        if (!entry.endsWith('/>')) {
+            const end = text.indexOf(`</${tag}`, cursor);
+            if (end < 0 || end - start > 4096) return null;
+            entry = text.slice(start, end);
+        }
+        const length = integer(xmlValue(entry, 'Item:Length'));
+        const rawPadding = xmlValue(entry, 'Item:Padding');
+        const padding = rawPadding === null ? 0 : integer(rawPadding);
+        if (length === null || length > fileLength || padding === null || padding > fileLength) return null;
+        items.push({ semantic: xmlValue(entry, 'Item:Semantic'), length, padding });
     }
-    const items = entries.map(entry => ({
-        semantic: xmlValue(entry, 'Item:Semantic'),
-        length: integer(xmlValue(entry, 'Item:Length')),
-        padding: integer(xmlValue(entry, 'Item:Padding')) || 0,
-    }));
+    if (items.length < 2 || items[0].semantic !== 'Primary') return null;
     let end = fileLength;
     for (let i = items.length - 1; i > 0; i -= 1) {
         const item = items[i];
         if (item.length === null || item.length <= 0) return null;
         const start = end - item.length;
-        if (start < 3) return null;
+        if (start < 3 || start >= end || start < 0) return null;
         if (item.semantic === 'MotionPhoto') return { videoOffset: start, videoLength: item.length };
         end = start - items[i - 1].padding;
+        if (end < 3) return null;
     }
     return null;
 }
 
 function validVideo(buffer, candidate) {
+    if (!Number.isSafeInteger(candidate.videoOffset) || !Number.isSafeInteger(candidate.videoLength)
+        || candidate.videoOffset < 3 || candidate.videoLength < 16
+        || candidate.videoOffset > buffer.length - candidate.videoLength) return null;
     let offset = candidate.videoOffset;
     const end = offset + candidate.videoLength;
     const hasHeader = start => start >= 3 && start + 12 <= end && end <= buffer.length
@@ -75,20 +100,24 @@ function validVideo(buffer, candidate) {
     if (!hasHeader(offset)) {
         const min = Math.max(3, offset - SEARCH_RADIUS);
         const max = Math.min(buffer.length - 12, end - 12, offset + SEARCH_RADIUS);
-        let found = buffer.indexOf(FTYP, min + 4);
+        // Search a slice, not the whole remaining upload when ftyp is absent.
+        const window = buffer.subarray(min + 4, max + 8);
+        let found = window.indexOf(FTYP);
         let matched = false;
-        while (found !== -1 && found - 4 <= max) {
-            if (hasHeader(found - 4)) {
-                offset = found - 4;
+        while (found !== -1) {
+            const start = min + found;
+            if (hasHeader(start)) {
+                offset = start;
                 matched = true;
                 break;
             }
-            found = buffer.indexOf(FTYP, found + 1);
+            found = window.indexOf(FTYP, found + 1);
         }
         if (!matched) return null;
     }
     const stillLength = candidate.source === 'samsung_sef' ? candidate.stillLength : offset;
-    if (stillLength < 3 || stillLength > offset || end <= offset) return null;
+    if (!Number.isSafeInteger(stillLength) || stillLength < 3 || stillLength > offset || end <= offset
+        || buffer.lastIndexOf(JPEG_EOI, stillLength - 2) < 2) return null;
     return {
         source: candidate.source,
         videoOffset: offset,

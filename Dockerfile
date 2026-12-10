@@ -19,7 +19,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/nginx/sites-enabled/default /etc/nginx/sites-available/default \
     && ln -sf /dev/stdout /var/log/nginx/access.log \
-    && ln -sf /dev/stderr /var/log/nginx/error.log
+    && ln -sf /dev/stderr /var/log/nginx/error.log \
+    && sed -i '/^user /d; s@pid /run/nginx.pid;@pid /tmp/nginx.pid;@' /etc/nginx/nginx.conf
 
 WORKDIR /app/server
 ENV NODE_ENV=production \
@@ -30,14 +31,17 @@ RUN npm ci --omit=dev
 COPY server/ ./
 COPY --from=web-builder /build/dist/ /app/web/dist/
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+RUN mkdir -p /app/server/uploads && chown node:node /app/server/uploads
+# Application code stays root-owned/read-only; only temporary storage is writable.
+USER node
 
-EXPOSE 80
-# The API listens on 127.0.0.1:4000 and nginx fronts it on port 80. Any HTTP
+EXPOSE 8080
+# The API listens on 127.0.0.1:4000 and unprivileged nginx fronts it on 8080. Any HTTP
 # response counts as alive; only connection failures fail the check, so an
 # unreachable database still reports a working console.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["node", "-e", "const ping = u => fetch(u, { signal: AbortSignal.timeout(4000) }).then(() => true).catch(() => false); Promise.all([ping('http://127.0.0.1:4000/'), ping('http://127.0.0.1:80/')]).then(r => process.exit(r.every(Boolean) ? 0 : 1))"]
+    CMD ["node", "-e", "const ping = u => fetch(u, { signal: AbortSignal.timeout(4000) }).then(() => true).catch(() => false); Promise.all([ping('http://127.0.0.1:4000/'), ping('http://127.0.0.1:8080/')]).then(r => process.exit(r.every(Boolean) ? 0 : 1))"]
 
 # nginx daemonizes, then node takes over as PID 1. A node crash exits the
 # container so the compose restart policy brings it back.
-CMD ["sh", "-c", "nginx && exec node app.js"]
+CMD ["sh", "-c", "umask 077; nginx && exec node app.js"]

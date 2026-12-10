@@ -88,3 +88,25 @@ test('sniff rejects unknown, truncated and misleading data without throwing', ()
         assert.deepEqual(sniff(bytes), { kind: null, format: null, mime: null, ext: null });
     }
 });
+
+test('ISO-BMFF rejects malformed or unbounded box sizes instead of reading following payload brands', () => {
+    for (const size of [0, 1, 8, 12, 15, 17, 0xffffffff]) {
+        const buffer = bmff('avif', ['avif']);
+        buffer.writeUInt32BE(size, 0);
+        assert.equal(sniff(buffer).kind, null, String(size));
+    }
+    const oversized = Buffer.alloc(64 * 1024 + 4);
+    oversized.writeUInt32BE(oversized.length);
+    oversized.write('ftypavif', 4);
+    assert.equal(sniff(oversized).kind, null);
+});
+
+test('SVG sniffing requires an XML/SVG root and does not accept nested HTML polyglots', () => {
+    for (const text of [
+        '<?xml version="1.0"?><html><svg/></html>', '<?xml version="1.0"?><root><svg/></root>',
+        '<!-- unclosed comment <svg/>', '<?xml unclosed <svg/>', '<!DOCTYPE html><svg/>',
+        '<!DOCTYPE svg [<!ENTITY payload SYSTEM "file:///etc/passwd">]><svg/>',
+        `${' '.repeat(64 * 1024)}<svg/>`, '<SVG/>',
+    ]) assert.equal(sniff(Buffer.from(text)).kind, null);
+    assert.equal(sniff(Buffer.from('<?xml version="1.0"?><!-- safe --><svg/>')).format, 'svg');
+});

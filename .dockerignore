@@ -9,5 +9,8 @@
 **/uploads
 server/test
 web/tests
-web/playwright.config.js
 logs
+.env
+.env.*
+.git
+.git/**
