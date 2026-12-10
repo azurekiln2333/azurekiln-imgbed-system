@@ -93,4 +93,5 @@ Exact implementation revision `62e7c8f`:
 - Build and release [48516337175](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48516337175): **success**, watched with `gh run watch --exit-status`.
 - API: **242/242** server tests; browser media: **55/55** unit tests; actual Edge console security/layout/workflow/docs: **29/29**. Real AVIF/WebP/resize/HEIF/CSP smoke passed; hardened non-root/read-only nginx/MySQL/API/closed-registration healthcheck passed.
 - npm audit in both CI jobs: **0 vulnerabilities**. CodeQL [48516337125](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48516337125): **success**.
-- `git diff --check` passed for owned edits; no tests/builds/dev server/container executed locally. Final report-only push is verified separately below.
+- `git diff --check` passed for owned edits; no tests/builds/dev server/container executed locally.
+- Report commit `ce319b5` pushed successfully; final Build and release [48517130548](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48517130548) and CodeQL [48517130606](https://github.com/azurekiln2333/azurekiln-imgbed-system/actions/runs/48517130606) both **success**, watched to completion. Working tree was clean and remote branch matched the pushed revision.
