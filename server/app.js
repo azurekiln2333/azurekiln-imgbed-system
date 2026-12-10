@@ -34,7 +34,7 @@ function createConfig(env = process.env) {
     const publicBaseUrl = env.PUBLIC_BASE_URL ? normalizeBaseUrl(env.PUBLIC_BASE_URL) : '';
     if (env.DB_SSL && !['true', 'false'].includes(env.DB_SSL)) throw new Error('DB_SSL 必须为 true 或 false');
     const dbTls = env.DB_SSL === 'true' ? {
-        rejectUnauthorized: true, minVersion: 'TLSv1.2',
+        rejectUnauthorized: true, verifyIdentity: true, minVersion: 'TLSv1.2',
         ...(env.DB_SSL_CA_FILE ? { ca: fs.readFileSync(env.DB_SSL_CA_FILE, 'utf8') } : {}),
     } : undefined;
     const serverPublicKey = env.DB_SERVER_PUBLIC_KEY_FILE ? fs.readFileSync(env.DB_SERVER_PUBLIC_KEY_FILE, 'utf8') : undefined;

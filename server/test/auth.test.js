@@ -67,7 +67,7 @@ test('production rejects weak/default/missing JWT secrets and invalid expiry/bas
     for (const origin of ['https://host/path', 'javascript:alert(1)', 'https://user:secret@host']) assert.throws(() => createConfig({ ...env, CORS_ORIGINS: origin }));
     assert.deepEqual(createConfig({ ...env, CORS_ORIGINS: 'https://one.example,https://two.example' }).corsOrigins, ['https://one.example', 'https://two.example']);
     const secure = createConfig({ ...env, DB_SSL: 'true', DB_CONNECTION_LIMIT: '999999' }).db;
-    assert.deepEqual(secure.ssl, { rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+    assert.deepEqual(secure.ssl, { rejectUnauthorized: true, verifyIdentity: true, minVersion: 'TLSv1.2' });
     assert.equal(secure.allowPublicKeyRetrieval, false); assert.deepEqual(secure.flags, ['-LOCAL_FILES']);
     assert.equal(secure.connectionLimit, 100); assert.equal(secure.queueLimit, 100);
     assert.equal(createConfig({ DB_SOCKET_PATH: '/run/mysqld/mysqld.sock' }).db.socketPath, '/run/mysqld/mysqld.sock');
