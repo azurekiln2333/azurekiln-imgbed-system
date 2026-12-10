@@ -108,7 +108,7 @@ ADD CONSTRAINT `fk_mount_provider` FOREIGN KEY (`provider_id`) REFERENCES `image
 -- 验证迁移结果
 -- ====================================================
 SELECT 'Providers:' as '';
-SELECT * FROM image_providers;
+SELECT id, provider_key, provider_name, status, created_at, updated_at FROM image_providers;
 
 SELECT 'Mounts:' as '';
 SELECT m.*, p.provider_key, p.api_host

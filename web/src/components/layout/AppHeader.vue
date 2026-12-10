@@ -22,7 +22,7 @@ const isMobile = ref(false)
 const mobileQuery = typeof window === 'undefined' ? null : window.matchMedia('(max-width: 1023px)')
 const roleLabels = { admin: '管理员', user: '普通用户' }
 
-const displayName = computed(() => props.user.username || '未登录')
+const displayName = computed(() => typeof props.user.username === 'string' ? props.user.username : '未登录')
 const roleLabel = computed(() => roleLabels[props.user.role] || props.user.role || '普通用户')
 const initial = computed(() => displayName.value.charAt(0).toUpperCase())
 

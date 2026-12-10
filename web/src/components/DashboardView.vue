@@ -6,6 +6,7 @@ import UploadView from './UploadView.vue'
 import GalleryView from './GalleryView.vue'
 import TokensView from './TokensView.vue'
 import SettingsView from './SettingsView.vue'
+import { clearSession } from '../api'
 
 const emit = defineEmits(['navigate'])
 
@@ -57,8 +58,7 @@ function onKeydown(event) {
 
 function logout() {
   if (!window.confirm('确定要退出登录吗？')) return
-  localStorage.removeItem('auth_token')
-  localStorage.removeItem('user_info')
+  clearSession()
   emit('navigate', '/login')
 }
 

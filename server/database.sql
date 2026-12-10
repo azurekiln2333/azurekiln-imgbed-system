@@ -1,6 +1,8 @@
 -- ====================================================
 -- ImageHost 图床数据库初始化脚本
--- 执行前请先创建数据库: CREATE DATABASE imagehost CHARACTER SET utf8mb4;
+-- 执行前请先创建数据库: CREATE DATABASE image_azurekiln_cn CHARACTER SET utf8mb4;
+-- No seeded accounts or credentials. Bootstrap the first admin with startup-only
+-- BOOTSTRAP_ADMIN_USERNAME / BOOTSTRAP_ADMIN_PASSWORD (see docs/security.md).
 -- ====================================================
 
 USE image_azurekiln_cn;

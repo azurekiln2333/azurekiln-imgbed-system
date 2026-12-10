@@ -42,6 +42,7 @@ function editProvider(provider) {
 }
 
 async function saveProvider() {
+  if (role !== 'admin' || busy.value) return
   if (!providerForm.provider_name.trim() || !providerForm.api_host.trim()) { error.value = '请填写显示名称和 API 地址'; return }
   busy.value = true
   error.value = ''
@@ -61,7 +62,7 @@ async function saveProvider() {
 }
 
 async function deleteProvider() {
-  if (!selectedProvider.value || !window.confirm('确定删除此存储节点吗？关联的挂载点也会被删除。')) return
+  if (role !== 'admin' || busy.value || !selectedProvider.value || !window.confirm('确定删除此存储节点吗？关联的挂载点也会被删除。')) return
   busy.value = true
   try {
     await request(`/providers/${selectedProvider.value.id}`, { method: 'DELETE' })
@@ -86,6 +87,7 @@ function editMount(mount) {
 }
 
 async function saveMount() {
+  if (role !== 'admin' || busy.value) return
   if (!mountForm.provider_id || !mountForm.mount_name.trim()) { error.value = '请选择存储节点并填写挂载点名称'; return }
   if (mountForm.is_backup && !mountForm.backup_for) { error.value = '备份挂载点必须选择备份目标'; return }
   busy.value = true
@@ -105,7 +107,7 @@ async function saveMount() {
 }
 
 async function deleteMount() {
-  if (!selectedMount.value || !window.confirm('确定删除此挂载点吗？')) return
+  if (role !== 'admin' || busy.value || !selectedMount.value || !window.confirm('确定删除此挂载点吗？')) return
   busy.value = true
   try {
     await request(`/mounts/${selectedMount.value.id}`, { method: 'DELETE' })
@@ -161,6 +163,7 @@ onMounted(() => {
   <section class="space-y-4">
     <h2 class="text-2xl font-bold text-on-surface">系统设置</h2>
     <p v-if="error" role="alert" class="p-3 bg-error/10 text-error rounded-lg text-sm">{{ error }}</p>
+    <p v-if="role !== 'admin'" class="text-sm text-on-surface-variant">存储配置仅供查看；修改节点、挂载点与压缩策略需要管理员登录会话。</p>
 
     <div class="flex flex-wrap gap-1 border-b border-outline-variant/40" role="tablist" aria-label="设置分类">
       <button role="tab" :aria-selected="tab === 'providers'" class="px-4 py-2.5 -mb-px text-sm font-bold border-b-2" :class="tab === 'providers' ? 'border-primary text-primary' : 'border-transparent text-on-surface-variant hover:text-on-surface'" @click="tab = 'providers'">存储节点</button>
@@ -193,7 +196,7 @@ onMounted(() => {
         </button>
       </div>
 
-      <div class="lg:col-span-8 bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-4 sm:p-5">
+      <div v-if="role === 'admin'" class="lg:col-span-8 bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-4 sm:p-5">
         <div class="flex items-center justify-between gap-3 mb-4">
           <h3 class="text-base font-bold">{{ selectedProvider ? `修改节点 ${selectedProvider.provider_name}` : '新建存储节点' }}</h3>
           <button v-if="selectedProvider && role === 'admin'" class="text-xs text-error font-bold hover:underline" @click="deleteProvider">删除此节点</button>
@@ -231,7 +234,7 @@ onMounted(() => {
       <div class="lg:col-span-4 bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-3">
         <div class="flex items-center justify-between gap-2 mb-2 px-1">
           <span class="text-xs font-bold text-on-surface-variant uppercase tracking-wider">挂载点列表</span>
-          <button class="text-xs text-primary font-bold hover:underline" @click="resetMount">+ 新建</button>
+          <button v-if="role === 'admin'" class="text-xs text-primary font-bold hover:underline" @click="resetMount">+ 新建</button>
         </div>
         <p v-if="!mounts.length" class="text-sm text-on-surface-variant px-1 py-2">暂无挂载点，请新建</p>
         <button
@@ -252,7 +255,7 @@ onMounted(() => {
         </button>
       </div>
 
-      <div class="lg:col-span-8 bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-4 sm:p-5">
+      <div v-if="role === 'admin'" class="lg:col-span-8 bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-4 sm:p-5">
         <div class="flex items-center justify-between gap-3 mb-4">
           <h3 class="text-base font-bold">{{ selectedMount ? `修改挂载点 ${selectedMount.mount_name}` : '新建挂载点' }}</h3>
           <button v-if="selectedMount" class="text-xs text-error font-bold hover:underline" @click="deleteMount">删除此挂载点</button>

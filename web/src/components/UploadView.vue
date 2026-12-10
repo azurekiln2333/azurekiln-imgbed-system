@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { imageUrl, request } from '../api'
+import { imageUrl, request, expireSession, getAuthToken } from '../api'
+import { buildImageSnippets } from '../lib/links.js'
 import { ACCEPT_ATTR, DEFAULT_COMPRESSION_POLICY, buildUploadForm, isAcceptedFile, prepareUpload, resolveUploadOptions } from '../lib/media/index.js'
 
 const queue = ref([])
@@ -91,9 +92,8 @@ function showLinks(item) {
   const result = item.result
   const url = imageUrl(result.image_key)
   links.value = {
-    markdown: `![${item.file.name}](${url})`,
-    html: `<img src="${url}" alt="${item.file.name}" />`,
-    direct: result.direct_url || url,
+    ...buildImageSnippets(url, item.file.name),
+    direct: url,
     archive: result.variants?.archive ? imageUrl(result.image_key, 'archive') : '',
     live: result.variants?.live ? imageUrl(result.image_key, 'live') : ''
   }
@@ -124,7 +124,7 @@ function addFiles(files) {
       continue
     }
     queue.value.push({
-      id: ++nextId, file, preview: URL.createObjectURL(file), previewFailed: false,
+      id: ++nextId, file, preview: '', previewFailed: true,
       status: 'pending', stage: 'detect', progress: 0, speed: '', originalSize: file.size,
       outputSize: null, isLive: false, liveKept: false, warnings: [], error: '', result: null
     })
@@ -164,7 +164,8 @@ function uploadItem(item, form) {
     let previousLoaded = 0
     let previousTime = Date.now()
     xhr.open('POST', '/api/upload')
-    xhr.setRequestHeader('Authorization', `Bearer ${localStorage.getItem('auth_token') || ''}`)
+    const token = getAuthToken()
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
     xhr.upload.onprogress = event => {
       if (!event.lengthComputable) return
       item.progress = Math.round(event.loaded / event.total * 100)
@@ -177,9 +178,14 @@ function uploadItem(item, form) {
     }
     xhr.onload = () => {
       let data = {}
-      try { data = JSON.parse(xhr.responseText) } catch { /* invalid server response */ }
+      try { data = JSON.parse(xhr.responseText) || {} } catch { /* invalid server response */ }
+      if (xhr.status === 401) expireSession()
       if (xhr.status >= 200 && xhr.status < 300 && data.image_key) resolve(data)
-      else reject(new Error(data.error || `上传失败 (${xhr.status})`))
+      else {
+        const error = new Error(data.error || `上传失败 (${xhr.status})`)
+        error.status = xhr.status
+        reject(error)
+      }
     }
     xhr.onerror = () => reject(new Error('网络错误，上传失败'))
     xhr.onabort = () => reject(new Error('上传已取消'))
@@ -215,8 +221,10 @@ async function startUpload() {
         item.liveKept = Boolean(prepared.liveVideo)
         item.warnings = Array.isArray(prepared.meta.warnings) ? prepared.meta.warnings : []
         URL.revokeObjectURL(item.preview)
-        item.preview = URL.createObjectURL(prepared.display)
-        item.previewFailed = false
+        // Never hand an untrusted original to <img> before media preflight.
+        // Only the pipeline's bounded WebP thumbnail is safe to decode here.
+        item.preview = prepared.thumb ? URL.createObjectURL(prepared.thumb) : ''
+        item.previewFailed = !item.preview
         item.status = 'uploading'
         item.stage = 'upload'
         item.progress = 0
@@ -233,6 +241,7 @@ async function startUpload() {
       } catch (err) {
         item.status = 'error'
         item.error = err.message || '处理或上传失败，请重试'
+        if (err.status === 401) break
       }
     }
   } finally { busy.value = false }
@@ -273,6 +282,7 @@ onUnmounted(() => {
             <span class="text-sm text-on-surface-variant mt-1 mb-4">支持 JPG、PNG、WebP、AVIF、HEIC / HEIF、GIF、SVG、BMP、JXL，单张最大 50MB</span>
             <span class="px-4 py-2 bg-primary text-white text-sm font-bold rounded-lg">选择文件</span>
           </button>
+          <p class="text-xs text-on-surface-variant">为避免原图解码耗尽内存，仅预览处理后生成的缩略图；原文件和无法安全预览的图片仍可上传。</p>
           <input ref="fileInput" type="file" class="hidden" :accept="ACCEPT_ATTR" :disabled="busy" aria-label="选择上传图片" multiple @change="addFiles($event.target.files)" />
         </div>
 
@@ -316,7 +326,7 @@ onUnmounted(() => {
           </div>
           <label class="flex items-start gap-2.5 p-3 bg-surface-container-low rounded-lg">
             <input v-model="isPrivate" :disabled="busy" type="checkbox" class="w-4 h-4 mt-0.5 rounded border-outline-variant" />
-            <span><span class="block text-sm font-medium">存放在私有目录</span><span class="block text-xs text-on-surface-variant mt-0.5">勾选后图片将存入用户专属目录，否则存入公共目录</span></span>
+            <span><span class="block text-sm font-medium">存放在私有目录</span><span class="block text-xs text-on-surface-variant mt-0.5">勾选后图片将存入用户专属目录，否则存入公共目录；两者的图片及存档/视频链接均可公开访问，请勿上传敏感内容</span></span>
           </label>
           <p v-if="policyLoading" role="status" class="text-xs text-on-surface-variant">正在读取压缩策略…</p>
           <template v-else>

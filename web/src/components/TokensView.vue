@@ -136,9 +136,10 @@ async function copyToken() {
       field.style.position = 'fixed'
       field.style.opacity = '0'
       document.body.appendChild(field)
-      field.select()
-      document.execCommand('copy')
-      document.body.removeChild(field)
+      try {
+        field.select()
+        if (!document.execCommand('copy')) throw new Error('Copy failed')
+      } finally { field.remove() }
     }
     copied.value = true
     notice.value = '令牌已复制到剪贴板'
@@ -188,6 +189,7 @@ onMounted(loadTokens)
 
       <div v-if="createdToken" class="mt-5 rounded-lg border border-primary/30 bg-primary/5 p-4">
         <p class="text-xs font-bold text-primary mb-2">新令牌（仅显示这一次，请立即保存）</p>
+        <button type="button" class="text-xs font-bold text-primary mb-2 hover:underline" @click="createdToken = ''; copied = false">我已保存，隐藏令牌</button>
         <div class="flex flex-col sm:flex-row gap-2">
           <input :value="createdToken" readonly aria-label="新建的令牌" class="min-w-0 flex-1 bg-surface-container-lowest rounded-lg px-3 py-2 text-sm font-mono break-all" @focus="$event.target.select()" />
           <button type="button" class="px-4 py-2 rounded-lg bg-primary text-white text-sm font-bold shrink-0" @click="copyToken">{{ copied ? '已复制' : '复制' }}</button>

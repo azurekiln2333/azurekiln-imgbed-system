@@ -7,6 +7,7 @@ test('registration and login use the public auth routes', async ({ page }, testI
   let loginPath = ''
   await page.route('**/api/auth/**', route => {
     const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/config')) return route.fulfill({ json: { allow_register: true } })
     if (path.endsWith('/register')) registerPath = path
     if (path.endsWith('/login')) loginPath = path
     return route.fulfill({ json: path.endsWith('/login') ? { token: 'test-token', user: { username: 'tester', role: 'admin' } } : { token: 'new-token' } })
@@ -16,14 +17,14 @@ test('registration and login use the public auth routes', async ({ page }, testI
   await page.screenshot({ path: testInfo.outputPath('login-desktop.png'), fullPage: true })
   await page.goto('/register')
   await page.getByLabel('用户名').fill('tester')
-  await page.getByLabel('密码', { exact: true }).fill('password123')
-  await page.getByLabel('确认密码').fill('password123')
+  await page.getByLabel('密码', { exact: true }).fill('password12345')
+  await page.getByLabel('确认密码').fill('password12345')
   await page.getByRole('checkbox').check()
   await page.getByRole('button', { name: '立即注册' }).click()
   await expect(page).toHaveURL(/\/login$/)
   expect(registerPath).toBe('/api/auth/register')
   await page.getByLabel('用户名或邮箱').fill('tester')
-  await page.getByLabel('密码', { exact: true }).fill('password123')
+  await page.getByLabel('密码', { exact: true }).fill('password12345')
   await page.getByRole('button', { name: '立即登录' }).click()
   await expect(page.getByRole('heading', { name: '上传中心' })).toBeVisible()
   expect(loginPath).toBe('/api/auth/login')

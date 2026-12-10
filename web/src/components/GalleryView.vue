@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import { imageUrl, request } from '../api'
+import { buildImageSnippets } from '../lib/links.js'
 
 const props = defineProps({ query: { type: String, default: '' } })
 const images = ref([])
@@ -198,11 +199,12 @@ function download() {
   link.click()
 }
 
+function imageSnippets(image) {
+  return buildImageSnippets(imageUrl(image.image_key), image.original_name || image.image_key)
+}
+
 function copyEmbed(type) {
-  if (!selected.value) return
-  const url = imageUrl(selected.value.image_key)
-  const name = selected.value.original_name || selected.value.image_key
-  copy(type === 'markdown' ? `![${name}](${url})` : `<img src="${url}" alt="${name}" />`)
+  if (selected.value) copy(imageSnippets(selected.value)[type])
 }
 
 function onKeydown(event) { if (event.key === 'Escape') closeModal() }
@@ -237,7 +239,7 @@ onUnmounted(() => { document.removeEventListener('keydown', onKeydown); restoreS
           <p class="text-[11px] text-on-surface-variant mb-2.5">{{ sizeSummary(image) }}</p>
           <div class="flex items-center gap-1.5">
             <button class="flex-1 min-w-0 flex items-center justify-center gap-1 px-1 py-1.5 bg-primary/10 hover:bg-primary/20 text-primary rounded-lg text-[10px] font-bold whitespace-nowrap" @click="copy(imageUrl(image.image_key))"><span class="material-symbols-outlined text-xs">link</span> 复制链接</button>
-            <button class="flex-1 min-w-0 flex items-center justify-center gap-1 px-1 py-1.5 bg-surface-container-high text-on-surface-variant rounded-lg text-[10px] font-bold whitespace-nowrap" @click="copy(`![${image.original_name}](${imageUrl(image.image_key)})`)"><span class="material-symbols-outlined text-xs">code</span> MD</button>
+            <button class="flex-1 min-w-0 flex items-center justify-center gap-1 px-1 py-1.5 bg-surface-container-high text-on-surface-variant rounded-lg text-[10px] font-bold whitespace-nowrap" @click="copy(imageSnippets(image).markdown)"><span class="material-symbols-outlined text-xs">code</span> MD</button>
             <button class="p-1.5 hover:bg-error/10 text-error rounded-lg" title="删除图片" aria-label="删除图片" @click="remove(image)"><span class="material-symbols-outlined text-sm">delete</span></button>
           </div>
         </div>
@@ -270,7 +272,7 @@ onUnmounted(() => { document.removeEventListener('keydown', onKeydown); restoreS
             <div class="bg-glass px-3 py-1.5 rounded-lg flex gap-3 items-center shadow-lg">
               <button class="hover:text-primary flex items-center gap-1 text-xs font-bold" @click="download"><span class="material-symbols-outlined text-base">download</span> 下载</button>
               <span class="w-px h-4 bg-outline-variant/40"></span>
-              <a :href="imageUrl(selected.image_key)" target="_blank" rel="noopener" class="hover:text-primary flex items-center gap-1 text-xs font-bold"><span class="material-symbols-outlined text-base">open_in_new</span> 新窗口</a>
+              <a :href="imageUrl(selected.image_key)" target="_blank" rel="noopener noreferrer" class="hover:text-primary flex items-center gap-1 text-xs font-bold"><span class="material-symbols-outlined text-base">open_in_new</span> 新窗口</a>
             </div>
           </div>
           <button class="absolute top-3 left-3 p-1.5 bg-surface-container-highest/80 rounded-lg" aria-label="关闭详情" title="关闭详情" @click="closeModal"><span class="material-symbols-outlined text-lg">close</span></button>
@@ -304,7 +306,7 @@ onUnmounted(() => { document.removeEventListener('keydown', onKeydown); restoreS
                 <input :id="`gallery-${entry.variant}-link`" :value="entry.url" readonly class="w-full min-w-0 bg-surface-container-highest rounded-lg px-3 py-2 text-xs font-mono truncate" />
                 <div class="flex flex-wrap gap-2">
                   <button class="px-3 py-1.5 rounded-lg bg-surface-container-high text-xs font-bold" @click="copy(entry.url)">复制{{ entry.label }}链接</button>
-                  <a :href="entry.url" target="_blank" rel="noopener" class="px-3 py-1.5 rounded-lg bg-primary/10 text-primary text-xs font-bold">打开{{ entry.label }}</a>
+                  <a :href="entry.url" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-lg bg-primary/10 text-primary text-xs font-bold">打开{{ entry.label }}</a>
                 </div>
               </div>
             </div>
